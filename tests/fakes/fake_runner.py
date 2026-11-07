@@ -9,6 +9,7 @@ import argparse, json, os, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model"); ap.add_argument("--kind")
+ap.add_argument("--runtime", default="mlx"); ap.add_argument("--gguf", action="append")   # the llama.cpp runners' extras
 a = ap.parse_args()
 tasks = json.load(sys.stdin)["tasks"]
 log = os.environ.get("FAKE_LOG")
@@ -33,7 +34,8 @@ time.sleep(0.05)
 if os.environ.get("FAKE_LOAD_FAIL"):
     print(json.dumps({"event": "error", "error": "load failed: fake"}), flush=True)
     note(ev="end"); sys.exit(3)
-print(json.dumps({"event": "loaded", "load_s": 1.5, "runtime": "fake"}), flush=True)
+llama = a.runtime == "llama_cpp" or a.kind == "systemone"
+print(json.dumps({"event": "loaded", "load_s": 1.5, "runtime": "fake-llama_cpp" if llama else "fake"}), flush=True)
 for i, t in enumerate(tasks):
     if a.kind == "asr":
         assert os.path.exists(t["audio"]), t

@@ -1,6 +1,6 @@
 """A1 Bench: offline benchmarks for the models on the A1.
 
-    agent.py bench <suite|all> [--fresh] [--model PATH]
+    agent.py bench <suite|all> [--fresh] [--model PATH] [--runtime mlx|llama_cpp]
 
 With no --model the bench picks the model for you: it searches every model on the A1 that fits this Mac,
 screens new ones on a few tasks, runs the finalists on the whole bank, reuses runs already measured on this
@@ -12,12 +12,20 @@ beside a download. Each model runs in its own subprocess (bench_runner.py in the
 another: the model loads, answers every task, exits, and its memory is gone before the next one starts.
 Scoring happens here, in plain Python, so it is the same for every runtime and testable without a model.
 
+Runtimes: MLX (the default on Macs) or llama.cpp (the default on Linux, e.g. the Pi 5), chosen with --runtime or
+BENCH_RUNTIME. llama_cpp searches the GGUF twins listed in stash/manifests/gguf-bench-twins-*.json (discover_gguf) and
+runs them through llama-server: chat suites via bench_runner.py --runtime llama_cpp, decision suites via
+decision_runner.py --kind systemone. Rows carry runtime and model_path, so a GGUF and its MLX twin sit side by side.
+--model PATH runs a GGUF folder on llama.cpp whatever --runtime says.
+
 Banks: tests/bench/<suite>.jsonl, synthetic only. Caches (spoken audio, the SQLite sample, unsent rows) live in
 ~/.nvme-stash/bench/; nothing is written to the A1.
 """
 import hashlib, json, math, os, re, sqlite3, statistics, subprocess, sys, threading, time, urllib.error, uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+from llama_server import gguf_files, gguf_size, kill_group
 
 ROOT = Path(__file__).resolve().parents[1]
 BANKS = ROOT / "tests" / "bench"
@@ -29,6 +37,8 @@ TYPES = {"exact", "sql_result", "json_schema", "click_in_box", "decision"}
 MAX_TOKENS = {"exact": 64, "sql_result": 320, "json_schema": 400, "click_in_box": 32, "decision": 0}
 # Chat models only: embedders, rerankers, routers, decision heads, OCR and speech models answer other questions.
 NOT_CHAT = re.compile(r"embed|rerank|router|guard|jev|laya|clef|docling|ocr|tts|kokoro|harness|whisper", re.I)
+RUNTIMES = ("mlx", "llama_cpp")
+GGUF_OK = {"ok", "skipped", "on drive"}          # map statuses whose files are verified on the A1; "queued" ones are not
 
 
 # ---------------------------------------------------------------- banks
@@ -446,7 +456,11 @@ def kev_base(d: Path, stash: Path):
     return next((stash / r / name for r in ("models/hf", "models/mlx", "models") if name and (stash / r / name).is_dir()), None)
 
 
-def model_kind(d: Path, suite):
+def model_kind(d: Path, suite, gguf=False, entry=None):
+    if gguf:
+        if suite in DECISION_SUITES:
+            return "systemone"
+        return "asr" if suite == "asr" else ("vlm" if gguf_parts(d, entry)[1] else "llm")
     if suite in DECISION_SUITES:
         return decision_family(d) or "clef"
     if suite == "asr":
@@ -497,6 +511,91 @@ def discover_models(A, suite, ram_bytes, limit=None):
     return [d for _, d in sorted(found)][:limit]
 
 
+def default_runtime(env=None, platform=None):
+    """BENCH_RUNTIME if set, else llama_cpp on Linux (no MLX there) and mlx everywhere else."""
+    r = (env or {}).get("BENCH_RUNTIME")
+    if r:
+        if r not in RUNTIMES:
+            raise SystemExit(f"BENCH_RUNTIME must be one of {', '.join(RUNTIMES)}: {r}")
+        return r
+    return "llama_cpp" if (platform or sys.platform).startswith("linux") else "mlx"
+
+
+def gguf_map_path(stash: Path, env=None):
+    """BENCH_GGUF_MAP (absolute, or relative to the stash), else the newest stash/manifests/gguf-bench-twins-*.json."""
+    env = env or {}
+    if env.get("BENCH_GGUF_MAP"):
+        p = Path(env["BENCH_GGUF_MAP"])
+        return p if p.is_absolute() else stash / p
+    maps = sorted((stash / "manifests").glob("gguf-bench-twins-*.json"))
+    return maps[-1] if maps else None
+
+
+def load_gguf_map(path):
+    """The map's usable entries: status ok / skipped / on drive, a gguf folder and a list of suites. Read-only; a map
+    that is missing or still being written (not JSON yet) reads as empty, so a bench never trips on a download."""
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, ValueError, TypeError):
+        return []
+    items = doc.get("items") if isinstance(doc, dict) else doc
+    out = []
+    for e in items if isinstance(items, list) else []:
+        if not isinstance(e, dict) or not isinstance(e.get("status"), str) or e["status"] not in GGUF_OK:
+            continue
+        if not isinstance(e.get("gguf"), str) or not isinstance(e.get("suites"), list):
+            continue
+        files = [f for f in e["files"] if isinstance(f, str)] if isinstance(e.get("files"), list) else []
+        out.append({**e, "files": files or None, "suites": [x for x in e["suites"] if isinstance(x, str)],
+                    "runtime": str(e.get("runtime") or "llama.cpp")})
+    return out
+
+
+def is_gguf(d: Path):
+    """A folder only llama.cpp can load: .gguf files and no MLX/HF weights. Used for a named --model; discovered models
+    get their runtime from the search that found them."""
+    d = Path(d)
+    has = lambda pat: any(not p.name.startswith("._") for p in d.glob(pat))
+    return has("*.gguf") and not (has("*.safetensors") or has("*.npz") or (d / "clef_mlx.py").exists() or (d / "head.pt").exists())
+
+
+def gguf_entry(entries, d: Path, stash: Path):
+    """The map entry for a GGUF folder, or None (a folder run with --model need not be on the map)."""
+    rp = os.path.realpath(d)
+    return next((e for e in entries if os.path.realpath(stash / e["gguf"]) == rp), None)
+
+
+def gguf_parts(d: Path, entry=None):
+    """(model file, projector or None) for a GGUF folder, using the map's file list when there is one."""
+    return gguf_files(d, (entry or {}).get("files"))
+
+
+def discover_gguf(A, suite, ram_bytes, entries, limit=None):
+    """Every verified GGUF twin on the map for this suite that fits in 75% of this machine's memory, smallest first.
+    Size is the GGUF file(s) the server loads (model plus projector), the same 1.2x headroom as the MLX search.
+    Decision suites take only systemone entries (they need POST /v1/systemone); chat suites only plain llama.cpp."""
+    found = []
+    for e in entries:
+        if suite not in e["suites"]:
+            continue
+        systemone = "systemone" in e["runtime"]
+        if (suite in DECISION_SUITES) != systemone or not e["runtime"].startswith("llama.cpp"):
+            continue                                  # whisper.cpp, or a chat model on a decision suite
+        d = A.STASH / e["gguf"]
+        try:
+            if not d.is_dir() or not A.inside_stash(d):
+                continue
+            model, mmproj = gguf_parts(d, e)
+            if not model or not A.inside_stash(model) or (mmproj and not A.inside_stash(mmproj)):
+                continue
+            size = gguf_size(model, mmproj)            # every part of a split model, plus the projector
+        except OSError:
+            continue                                   # a folder changing under a download: not a candidate this time
+        if 0 <= size and size * 1.2 <= ram_bytes * 0.75:
+            found.append((size, Path(os.path.realpath(d))))
+    return [d for _, d in sorted(found)][:limit]
+
+
 def resolve_model(A, arg):
     """--model PATH: absolute, or relative to the stash. Must be a folder inside /Volumes/A1/stash."""
     p = Path(arg)
@@ -532,13 +631,31 @@ def runner_tasks(tasks, cache: Path):
     return out
 
 
-def run_model(cmd, model: Path, kind, rtasks, timeout=1800):
+def runner_extra(model: Path, suite, entries=(), stash=None, gguf=True):
+    """Arguments after --model/--kind: a GGUF folder runs on llama.cpp, with the map's file list when it has one."""
+    if not gguf:
+        return []
+    files = (gguf_entry(entries, model, stash) or {}).get("files") if stash else None
+    args = [] if suite in DECISION_SUITES else ["--runtime", "llama_cpp"]
+    for f in files or []:
+        args += ["--gguf", f]
+    return args
+
+
+def planned_runtime(model: Path, suite, gguf=False):
+    """The runtime a row is filed under when the runner never says (it failed to load). MLX rows keep None, as before."""
+    if gguf:
+        return "llama_cpp_systemone" if suite in DECISION_SUITES else "llama_cpp"
+    return None
+
+
+def run_model(cmd, model: Path, kind, rtasks, timeout=1800, extra=()):
     """Start one runner subprocess for one model and collect its results. Peak RSS comes from wait4 on that child."""
-    got = {"load_s": None, "runtime": None, "results": {}, "mlx_peak": None, "error": None, "peak_rss": None}
+    got = {"load_s": None, "runtime": None, "results": {}, "mlx_peak": None, "error": None, "peak_rss": None, "server_pid": None}
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")   # no network during a run
     try:
         cmd = cmd(model) if callable(cmd) else cmd
-        proc = subprocess.Popen([*cmd, "--model", str(model), "--kind", kind], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([*cmd, "--model", str(model), "--kind", kind, *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, env=env)
     except OSError as e:
         got["error"] = f"runner did not start: {e}"[:300]
@@ -567,10 +684,15 @@ def run_model(cmd, model: Path, kind, rtasks, timeout=1800):
                 got["mlx_peak"] = ev.get("mlx_peak")
             elif ev.get("event") == "error":
                 got["error"] = ev.get("error")
+            elif ev.get("event") == "server" and isinstance(ev.get("pid"), int):
+                got["server_pid"] = ev["pid"]
     finally:
         _, status, ru = os.wait4(proc.pid, 0)
         proc.returncode = os.waitstatus_to_exitcode(status)
         killer.cancel()
+        # a runner that died (timeout SIGKILL, crash) can leave its llama-server up: stop it before the next model loads
+        if got["server_pid"] and proc.returncode != 0 and not kill_group(got["server_pid"]):
+            got["error"] = got["error"] or f"llama-server {got['server_pid']} would not stop"
         t_err.join(timeout=5)
         proc.stdout.close(); proc.stderr.close()
     # ru_maxrss is bytes on macOS, kilobytes on Linux
@@ -586,11 +708,18 @@ def _median(xs):
     return round(statistics.median(xs), 2) if xs else None
 
 
-def run_tasks(suite, tasks, model: Path, runner_cmd, cache: Path, timeout=1800):
+def run_tasks(suite, tasks, model: Path, runner_cmd, cache: Path, timeout=1800, extra=(), gguf=False, entry=None):
     """Load the model once, answer these tasks, score them. One runner process, exited before this returns."""
     db = sample_db(cache) if suite == "sql-ga4" else None
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    got = run_model(runner_cmd, model, model_kind(model, suite), runner_tasks(tasks, cache), timeout)
+    try:
+        kind = model_kind(model, suite, gguf, entry)
+    except OSError as e:                              # the folder changed since the search (a download): an errored row
+        kind = None
+        got = {"load_s": None, "runtime": None, "results": {}, "error": f"model folder unreadable: {e}"[:300], "peak_rss": None}
+    if kind:
+        got = run_model(runner_cmd, model, kind, runner_tasks(tasks, cache), timeout, extra)
+    got["runtime"] = got["runtime"] or planned_runtime(model, suite, gguf)
     results = []
     for t in tasks:
         r = got["results"].get(t["id"]) or {}
@@ -618,8 +747,8 @@ def make_row(suite, model: Path, stash: Path, machine, parts):
     }
 
 
-def bench_model(suite, tasks, model: Path, stash: Path, machine, runner_cmd, cache: Path, timeout=1800):
-    return make_row(suite, model, stash, machine, [run_tasks(suite, tasks, model, runner_cmd, cache, timeout)])
+def bench_model(suite, tasks, model: Path, stash: Path, machine, runner_cmd, cache: Path, timeout=1800, extra=(), gguf=False):
+    return make_row(suite, model, stash, machine, [run_tasks(suite, tasks, model, runner_cmd, cache, timeout, extra, gguf)])
 
 
 # ---------------------------------------------------------------- picking the best model
@@ -662,7 +791,7 @@ def known_runs(api, suite, machine, bank):
     return {r["model_path"]: r for r in (lb or {}).get("rows", []) if r.get("bank") == bank and not r.get("error") and r.get("model_path")}
 
 
-def find_best(suite, tasks, models, A, machine, runner_cmd, cache, env, fresh=False, queue=None, recommend=True):
+def find_best(suite, tasks, models, A, machine, runner_cmd, cache, env, fresh=False, queue=None, recommend=True, entries=(), gguf=False):
     """Search the candidates for the best model on this suite, loading one model at a time.
 
     1. Models already measured on this bank and Mac are reused (unless fresh).
@@ -691,7 +820,8 @@ def find_best(suite, tasks, models, A, machine, runner_cmd, cache, env, fresh=Fa
     def step(m, phase, ts):
         A.log(f"bench {suite}: {phase} {m.name} ({len(ts)} tasks)")
         A.activity(force=True, state="running", trigger="bench", phase=f"{phase.capitalize()}: {m.name} on {suite}", current=None)
-        return run_tasks(suite, ts, m, runner_cmd, cache, timeout)
+        return run_tasks(suite, ts, m, runner_cmd, cache, timeout, runner_extra(m, suite, entries, A.STASH, gguf), gguf,
+                         gguf_entry(entries, m, A.STASH) if gguf else None)
 
     screen, rest = screen_split(tasks, int(env.get("BENCH_SCREEN_TASKS", "4")))
     if len(todo) <= finalists_n or not rest:
@@ -773,28 +903,37 @@ def flush_queue(api, queue: Path):
 
 # ---------------------------------------------------------------- entry point
 
-def parse_args(argv):
-    suite, model, fresh = None, None, False
+USAGE = (f"usage: agent.py bench <{'|'.join(SUITES)}|all> [--fresh] [--model PATH] [--runtime {'|'.join(RUNTIMES)}]\n"
+         "  with no --model the bench searches every model on the A1 that fits this machine and picks the best\n"
+         "  --runtime (or BENCH_RUNTIME): mlx is the default on Macs, llama_cpp (GGUF twins from the map) on Linux")
+
+
+def parse_args(argv, with_runtime=False):
+    suite, model, fresh, runtime = None, None, False, None
     it = iter(argv)
     for a in it:
         if a == "--model":
             model = next(it, None)
         elif a.startswith("--model="):
             model = a.split("=", 1)[1]
+        elif a == "--runtime":
+            runtime = next(it, None)
+        elif a.startswith("--runtime="):
+            runtime = a.split("=", 1)[1]
         elif a == "--fresh":
             fresh = True
         elif suite is None:
             suite = a
-    if suite not in SUITES + ["all"]:
-        raise SystemExit(f"usage: agent.py bench <{'|'.join(SUITES)}|all> [--fresh] [--model PATH]\n"
-                         "  with no --model the bench searches every model on the A1 that fits this Mac and picks the best")
-    return suite, model, fresh
+    if suite not in SUITES + ["all"] or (runtime is not None and runtime not in RUNTIMES):
+        raise SystemExit(USAGE)
+    return (suite, model, fresh, runtime) if with_runtime else (suite, model, fresh)
 
 
 def main(argv, A, runner_cmd=None, ram_bytes=None):
     """Called by agent.py with the A1 mounted and scout.lock held."""
-    suite, model_arg, fresh = parse_args(argv)
+    suite, model_arg, fresh, runtime = parse_args(argv, with_runtime=True)
     env = A.ENV
+    runtime = runtime or default_runtime(env)
     cache = A.STATE_DIR / "bench"
     queue = cache / "pending.jsonl"
     # Text models run in the offline MLX venv (mlx_lm, mlx_vlm). Whisper in the mlx-examples layout (weights.safetensors /
@@ -810,27 +949,43 @@ def main(argv, A, runner_cmd=None, ram_bytes=None):
         fam = decision_family(model) or "clef"
         py = env.get(f"BENCH_PYTHON_{fam.upper().replace('-', '_')}") or str(venvs / ("clef" if fam == "clef" else "kev") / "bin" / "python")
         return [py, str(DECISION_RUNNER)]
-    runners = {"text": runner_cmd or [text_py, str(RUNNER)], "asr": runner_cmd or asr_cmd, "decision": runner_cmd or decision_cmd}
+    # llama.cpp runners are standard library only (llama_server.py): the agent's own Python runs them, Pi included
+    llama_py = env.get("BENCH_PYTHON_LLAMA") or sys.executable
+    runners = {"text": runner_cmd or [text_py, str(RUNNER)], "asr": runner_cmd or asr_cmd, "decision": runner_cmd or decision_cmd,
+               "gguf-text": runner_cmd or [llama_py, str(RUNNER)], "gguf-decision": runner_cmd or [llama_py, str(DECISION_RUNNER)]}
     if ram_bytes is None:
-        ram_bytes = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip() or 16 * 2 ** 30)
+        ram_bytes = (A.ram_bytes() if hasattr(A, "ram_bytes") else 0) or 16 * 2 ** 30
+    entries = []
+    named = resolve_model(A, model_arg) if model_arg else None
+    if runtime == "llama_cpp" or (named and is_gguf(named)):
+        mp = gguf_map_path(A.STASH, env)
+        entries = load_gguf_map(mp) if mp else []
+        if runtime == "llama_cpp" and not model_arg:
+            A.log(f"bench: llama_cpp runtime, {len(entries)} verified GGUF twin(s) on {mp.name if mp else 'no map'}")
     machine = machine_id(env)
     sent = flush_queue(A.api, queue)
     if sent:
         A.log(f"bench: posted {sent} queued run(s)")
     rows, picks = [], []
+    limit = int(env["BENCH_MAX_MODELS"]) if env.get("BENCH_MAX_MODELS") else None
     for s in (SUITES if suite == "all" else [suite]):
         tasks = load_bank(s)
-        cmd = runners["asr" if s == "asr" else "decision" if s in DECISION_SUITES else "text"]
-        if model_arg:                # one named model, full bank, no pick
-            m = resolve_model(A, model_arg)
-            find = lambda: find_best(s, tasks, [m], A, machine, cmd, cache, env, fresh=True, queue=queue, recommend=False)
+        gguf = is_gguf(named) if named else runtime == "llama_cpp"
+        if gguf and s == "asr":
+            A.log(f"bench asr: skipped on llama_cpp: whisper.cpp isn't stashed yet (its weights are in "
+                  f"models/ggml/whisper.cpp, its source is not)")
+            continue
+        cmd = runners[("gguf-" if gguf else "") + ("asr" if s == "asr" else "decision" if s in DECISION_SUITES else "text")]
+        if named:                    # one named model, full bank, no pick
+            find = lambda: find_best(s, tasks, [named], A, machine, cmd, cache, env, fresh=True, queue=queue, recommend=False,
+                                     entries=entries, gguf=gguf)
         else:
-            models = discover_models(A, s, ram_bytes, int(env["BENCH_MAX_MODELS"]) if env.get("BENCH_MAX_MODELS") else None)
+            models = discover_gguf(A, s, ram_bytes, entries, limit) if gguf else discover_models(A, s, ram_bytes, limit)
             if not models:
-                A.log(f"bench {s}: no suitable model on the A1")
+                A.log(f"bench {s}: no suitable {'GGUF twin on the map' if gguf else 'model on the A1'}")
                 continue
-            A.log(f"bench {s}: searching {len(models)} model(s) that fit {machine}: {', '.join(m.name for m in models)}")
-            find = lambda: find_best(s, tasks, models, A, machine, cmd, cache, env, fresh=fresh, queue=queue)
+            A.log(f"bench {s}: searching {len(models)} {runtime} model(s) that fit {machine}: {', '.join(m.name for m in models)}")
+            find = lambda: find_best(s, tasks, models, A, machine, cmd, cache, env, fresh=fresh, queue=queue, entries=entries, gguf=gguf)
         pick, full = find()
         rows += full
         if pick and not model_arg:

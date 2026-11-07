@@ -1,11 +1,15 @@
 """A1 Bench runner: loads ONE model, answers every task on stdin, prints JSON lines, exits.
 
     <mlx venv>/bin/python bench_runner.py --model /Volumes/A1/stash/models/mlx/Qwen3-4B-4bit --kind llm|vlm|asr < tasks.json
+    python3 bench_runner.py --runtime llama_cpp --model /Volumes/A1/stash/models/gguf/Qwen3-1.7B-GGUF --kind llm [--gguf FILE] < tasks.json
 
 stdin:  {"tasks": [{"id", "prompt", "max_tokens", "audio"?}]}
 stdout: {"event": "loaded", "load_s", "runtime"}, then {"event": "result", "id", "output", "ttft_ms", "tok_s", "latency_ms"}
         per task, then {"event": "done", "mlx_peak"}; {"event": "error", "error"} if the model can't load.
 Greedy decoding, thinking off where the chat template allows it. bench.py scores the outputs; this file only runs them.
+--runtime llama_cpp serves the folder's GGUF with llama-server (llama_server.py, standard library only, so any Python
+runs it) and streams each task through /v1/chat/completions with the same prompts and max_tokens. --mmproj is passed
+when the folder has a projector. The server is stopped when the runner exits, however it exits.
 """
 import argparse, json, sys, time
 
@@ -63,6 +67,21 @@ def load_text(path, kind):
     raise RuntimeError(" | ".join(errors))
 
 
+def load_llama_cpp(path, gguf_names=None):
+    """(runtime, answer, server): llama-server on the folder's GGUF, healthy before this returns."""
+    import llama_server as L
+    gguf, mmproj = L.gguf_files(path, gguf_names)
+    if not gguf:
+        raise RuntimeError(f"no .gguf in {path}" + (f" named {', '.join(gguf_names)}" if gguf_names else ""))
+    srv = L.LlamaServer(gguf, mmproj=mmproj)
+    try:
+        srv.start(on_spawn=lambda pid: emit(event="server", pid=pid))
+    except BaseException:
+        srv.stop()
+        raise
+    return "llama_cpp", srv.chat, srv
+
+
 def read_wav(path):
     import wave
     import numpy as np
@@ -96,8 +115,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--kind", choices=["llm", "vlm", "asr"], default="llm")
+    ap.add_argument("--runtime", choices=["mlx", "llama_cpp"], default="mlx")
+    ap.add_argument("--gguf", action="append", help="model file(s) in the folder to load (the map's files); repeatable")
     a = ap.parse_args()
     tasks = json.load(sys.stdin)["tasks"]
+    if a.runtime == "llama_cpp":
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # so the finally below stops llama-server
+        if a.kind == "asr":
+            emit(event="error", error="load failed: asr has no llama.cpp runtime (whisper.cpp isn't stashed yet)")
+            return 3
+        server = None
+        try:
+            t0 = time.perf_counter()
+            try:
+                runtime, answer, server = load_llama_cpp(a.model, a.gguf)
+            except Exception as e:
+                emit(event="error", error=f"load failed: {e}"[:500])
+                return 3
+            emit(event="loaded", load_s=round(time.perf_counter() - t0, 3), runtime=runtime)
+            run_text(tasks, answer)
+            emit(event="done", mlx_peak=None)
+            return 0
+        finally:
+            if server:
+                server.stop()
     t0 = time.perf_counter()
     try:
         if a.kind == "asr":
@@ -108,21 +150,30 @@ def main():
         emit(event="error", error=f"load failed: {e}"[:500])
         return 3
     emit(event="loaded", load_s=round(time.perf_counter() - t0, 3), runtime=runtime)
-    for t in tasks:
-        try:
-            if a.kind == "asr":
+    if a.kind == "asr":
+        for t in tasks:
+            try:
                 s = time.perf_counter()
                 text = transcribe(t["audio"])
                 emit(event="result", id=t["id"], output=text.strip(), ttft_ms=None, tok_s=None,
                      latency_ms=round((time.perf_counter() - s) * 1000, 1))
-            else:
-                text, ttft, tps, lat = answer(t["prompt"], t.get("max_tokens", 256))
-                emit(event="result", id=t["id"], output=text, ttft_ms=round(ttft, 1) if ttft is not None else None,
-                     tok_s=round(tps, 2) if tps else None, latency_ms=round(lat, 1))
-        except Exception as e:
-            emit(event="result", id=t["id"], output=None, error=f"{type(e).__name__}: {e}"[:300])
+            except Exception as e:
+                emit(event="result", id=t["id"], output=None, error=f"{type(e).__name__}: {e}"[:300])
+    else:
+        run_text(tasks, answer)
     emit(event="done", mlx_peak=peak())
     return 0
+
+
+def run_text(tasks, answer):
+    """One result event per task, the same for every runtime."""
+    for t in tasks:
+        try:
+            text, ttft, tps, lat = answer(t["prompt"], t.get("max_tokens", 256))
+            emit(event="result", id=t["id"], output=text, ttft_ms=round(ttft, 1) if ttft is not None else None,
+                 tok_s=round(tps, 2) if tps else None, latency_ms=round(lat, 1))
+        except Exception as e:
+            emit(event="result", id=t["id"], output=None, error=f"{type(e).__name__}: {e}"[:300])
 
 
 if __name__ == "__main__":
