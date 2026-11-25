@@ -141,3 +141,56 @@ test("?view= in the address opens that tab; simulate opens Bench → Simulate (R
   assert.equal(start(""), "map");
   assert.equal(start("?view=admin"), "map");
 });
+
+// Best deals: a Mac may carry one deal. accept() takes the object directly, so Infinity and non-JSON values reach clean().
+const DEAL = { rank: 3, price: 1299, market_median: 1499, vs_market: -13.3, source: "Apple Refurbished", place: "Online",
+  flags: ["refurbished", "1-year warranty"], warranty: "AppleCare+", value_rating: "Good", item_url: "https://www.apple.com/shop/x", observed_at: "2026-11-24" };
+const withDeal = deal => ({ schema: "ram-scout-a1-macs/v1", macs: [{ id: "m4-pro-48gb", chip: "M4 Pro", gb: 48, deal }] });
+
+test("keeps a valid deal", () => {
+  const { w } = page({ hash: link(withDeal(DEAL)) });
+  assert.deepEqual(plain(w.RamScoutMacs.list()[0].deal), DEAL);
+  const bare = page({ hash: link({ schema: "ram-scout-a1-macs/v1", macs: [{ id: "m4", chip: "M4", gb: 16 }] }) });
+  assert.equal(bare.w.RamScoutMacs.list()[0].deal, null);
+});
+
+test("item_url https only", () => {
+  for (const item_url of ["http://www.apple.com/shop/x", "javascript:alert(1)", undefined]) {
+    const { w } = page();
+    w.RamScoutMacs.accept(withDeal({ ...DEAL, item_url }));
+    const d = plain(w.RamScoutMacs.list()[0].deal);
+    assert.equal(d.item_url, null);
+    assert.equal(d.price, DEAL.price);
+    assert.equal(d.rank, DEAL.rank);
+  }
+});
+
+test("drops unknown deal fields", () => {
+  const { w } = page();
+  w.RamScoutMacs.accept(withDeal({ ...DEAL, html: "<b>x</b>", token: "secret", flags: ["ok", 5, "x".repeat(41)] }));
+  const d = plain(w.RamScoutMacs.list()[0].deal);
+  assert.deepEqual(Object.keys(d).sort(), Object.keys(DEAL).sort());
+  assert.equal(d.html, undefined);
+  assert.equal(d.token, undefined);
+  assert.deepEqual(d.flags, ["ok"]);
+  const many = page();
+  many.w.RamScoutMacs.accept(withDeal({ ...DEAL, flags: Array(12).fill("f") }));
+  assert.equal(many.w.RamScoutMacs.list()[0].deal.flags.length, 8);
+});
+
+test("invalid deal is null, Mac kept", () => {
+  const bad = [{ price: "abc" }, { price: Infinity }, { price: 0 }, { price: 10000001 }, { rank: 0 }, { rank: 51 }, { rank: 2.5 }, { rank: "3" }];
+  for (const over of bad) {
+    const { w } = page();
+    w.RamScoutMacs.accept(withDeal({ ...DEAL, ...over }));
+    assert.equal(w.RamScoutMacs.list().length, 1, JSON.stringify(over));
+    assert.equal(w.RamScoutMacs.list()[0].deal, null, JSON.stringify(over));
+    assert.equal(w.RamScoutMacs.list()[0].label, "M4 Pro 48GB");
+  }
+  const { w } = page();
+  w.RamScoutMacs.accept(withDeal({ ...DEAL, market_median: "x", vs_market: Infinity }));
+  const d = plain(w.RamScoutMacs.list()[0].deal);
+  assert.equal(d.market_median, null);
+  assert.equal(d.vs_market, null);
+  assert.equal(d.price, DEAL.price);
+});

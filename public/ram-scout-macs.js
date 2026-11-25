@@ -11,6 +11,19 @@
   const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const num = (x, lo, hi) => (typeof x === "number" && Number.isFinite(x) && x >= lo && x <= hi ? x : null);
   const str = (x, max) => (typeof x === "string" && x.length <= max ? x : null);
+  // The Best deals entry for a Mac (one optional deal per Mac). A deal without a valid rank or price is null; the Mac stays.
+  function deal(d) {
+    if (!d || typeof d !== "object") return null;
+    const rank = Number.isInteger(d.rank) && d.rank >= 1 && d.rank <= 50 ? d.rank : null, price = num(d.price, 1, 1e7);
+    if (rank == null || price == null) return null;
+    return {
+      rank, price, market_median: num(d.market_median, 1, 1e7), vs_market: num(d.vs_market, -Infinity, Infinity),
+      source: str(d.source, 80), place: str(d.place, 120),
+      flags: (Array.isArray(d.flags) ? d.flags : []).filter(f => typeof f === "string" && f.length <= 40).slice(0, 8),
+      warranty: str(d.warranty, 120), value_rating: str(d.value_rating, 40), observed_at: str(d.observed_at, 40),
+      item_url: typeof d.item_url === "string" && d.item_url.startsWith("https://") ? str(d.item_url, 500) : null,
+    };
+  }
 
   // Rebuild every field from the payload; nothing is passed through as-is.
   function clean(p) {
@@ -32,6 +45,7 @@
         lowest_observed: lo && num(lo.price, 0, 1e7) != null ? {
           price: lo.price, price_basis: str(lo.price_basis, 40), observed_at: str(lo.observed_at, 40),
           item_url: /^https:\/\//.test(lo.item_url || "") ? str(lo.item_url, 500) : null } : null,
+        deal: deal(m.deal),
       });
     }
     return { generated_at: str(p.generated_at, 40), macs };
