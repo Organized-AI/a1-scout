@@ -291,6 +291,7 @@ details.st-m pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 "IBM
 <script src="lab.js"></script>
 <script src="jobs.js"></script>
 <script src="bench.js"></script>
+<script src="headroom.js"></script>
 <script src="consider.js"></script>
 <script src="sessions.js"></script>
 <script>
@@ -334,6 +335,8 @@ async function load() {
   render(true);
   // measured bench numbers feed the Lab; repaint it if it's open when they arrive
   BenchView.load(call).then(() => { if (view === "bench") render(); });
+  // Headroom's measured PACE runs feed the Lab the same way; a failed fetch leaves the Lab on its estimates.
+  HeadroomView.load(call).then(() => { if (view === "bench") render(); });
   pollActivity();
 }
 function shell(inner) {

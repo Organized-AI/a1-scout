@@ -140,13 +140,25 @@
     .sort((a, b) => slot.kinds.indexOf(a.kind) - slot.kinds.indexOf(b.kind) || a.bytes - b.bytes);
   const runtime = i => i.cat === "datasets" ? "DuckDB" : /\/gguf\//.test(i.path) ? "llama.cpp" : /\/hf\//.test(i.path) ? "PyTorch" : "MLX";
   const isModel = i => i.cat === "models";
-  const memNeed = i => (isModel(i) ? measured(i, null)?.peak_rss || i.bytes * 1.2 : 0);
+  const memNeed = (i, mid = null) => (isModel(i) ? headroomOf(i, mid)?.peak || measured(i, null)?.peak_rss || i.bytes * 1.2 : 0);
   const glyph = k => window.TYPES?.[k]?.glyph || "•";
   const label = k => window.TYPES?.[k]?.label || k;
   const machines = () => (window.MachineFit ? window.MachineFit(1, "").map(m => ({ id: m.id, label: m.label, gb: m.gb, from: m.from })) : [{ id: "m1", label: "M1 16GB", gb: 16 }]);
   const tps = (i, mid) => { const b = bw(mid); return b ? Math.min(150, 0.6 * b.gbs * 1e9 / Math.max(i.bytes, 1e8)) : null; };
   // Measured beats estimated: A1 Bench numbers for this model (speed and load on this Mac, memory from any Mac).
   const measured = (i, mid) => (window.BenchView && i?.path ? window.BenchView.measured(i.path, mid) : null);
+  // A measured Headroom PACE run on this Mac beats the bench and the estimate, for the model it ran (matched by name,
+  // and by quant when the run states one). Returns { tok_s, peak } or null; a missing field stays null.
+  const headroomOf = (i, mid) => {
+    const run = window.HeadroomView?.measured?.(mid);
+    if (!run || !i?.name) return null;
+    const want = String(run.selection?.model_id || "qwen3.8-27b").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const quant = String(run.selection?.quant || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const name = i.name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!name.includes(want) || (quant && !name.includes(quant))) return null;
+    const p = window.HeadroomView.paceOf(run);
+    return p.tok_s || p.peak ? p : null;
+  };
   const SUITE_FOR = { rag: "rag-notes", voice: "asr", scan: "html-json", screen: "screen", sql: "sql-ga4", loop: "gtm-gate", skills: "skill-select" };
   // the part whose quality the suite measures; checked first, then any other part with a run
   const SUITE_SLOT = { rag: "llm", voice: "asr", scan: "ext", screen: "vis", sql: "sqlm", loop: "gate", skills: "sel" };
@@ -192,13 +204,14 @@
       case "sae": return { s: (sc.passes || 1) * 0.3, what: "encode activations" };
       case "interp-model": return { s: (sc.passes || 1) * (0.4 + i.bytes / 1e9), what: `${sc.passes || 1} forward pass(es) with cache, CPU` };
       default: {
-        const real = measured(i, mid)?.tok_s, sca = real ? null : scaled(i, mid, borrow);
+        const hr = headroomOf(i, mid), real = hr?.tok_s ?? measured(i, mid)?.tok_s, sca = real ? null : scaled(i, mid, borrow);
         const t = real || sca?.rate || tps(i, mid);
         if (!t) return { s: 0, what: "no speed estimate on this Mac (no published memory bandwidth); an A1 Bench run on it measures one", noSpeed: true };
         const prompt = sc.prompt || (sc.htmlKB ? sc.htmlKB * 250 : 0) + (sc.patches || 0);
         if (slotId === "rtr") return { s: prompt / (t * 8) + 8 / t, what: "pick a route", measured: !!real, scaled: !!sca };
         if (!sc.gen && !prompt) return { s: 0, what: "skipped" };
-        return { s: prompt / (t * 8) + (sc.gen || 0) / t, what: `${prompt} prompt + ${sc.gen || 0} new tokens at ${real ? "" : "~"}${t.toFixed(0)} tok/s${real ? " (measured)" : sca ? ` (scaled from ${sca.label}'s measured run by memory bandwidth)` : ""}`, tps: t, measured: !!real, scaled: !!sca };
+        const src = real ? (hr?.tok_s ? " (measured, A1 Headroom run)" : " (measured)") : sca ? ` (scaled from ${sca.label}'s measured run by memory bandwidth)` : " (estimate)";
+        return { s: prompt / (t * 8) + (sc.gen || 0) / t, what: `${prompt} prompt + ${sc.gen || 0} new tokens at ${real ? "" : "~"}${t.toFixed(0)} tok/s${src}`, tps: t, measured: !!real, scaled: !!sca };
       }
     }
   }
@@ -211,8 +224,8 @@
     const filled = comps.filter(c => c.item);
     const runtimes = [...new Set(filled.map(c => runtime(c.item)))];
     // ~0.4 GB per runtime, except where measured peak memory already includes it
-    const overhead = runtimes.filter(r => r !== "DuckDB" && filled.some(c => runtime(c.item) === r && !measured(c.item, null)?.peak_rss));
-    const peak = filled.reduce((t, c) => t + memNeed(c.item), 0) + overhead.length * 0.4e9;
+    const overhead = runtimes.filter(r => r !== "DuckDB" && filled.some(c => runtime(c.item) === r && !measured(c.item, null)?.peak_rss && !headroomOf(c.item, mach.id)));
+    const peak = filled.reduce((t, c) => t + memNeed(c.item, mach.id), 0) + overhead.length * 0.4e9;
     const budget = mach.gb * 2 ** 30 * 0.75;
     const stages = filled.map(c => { const m = measured(c.item, mach.id);
       return { ...c, ...stageTime(c.slot.id, c.item, sc, mach.id, !!st.borrow), load: isModel(c.item) ? m?.load_s ?? c.item.bytes / A1_READ : 0, loadMeasured: m?.load_s != null }; });
@@ -321,8 +334,8 @@
     const outX = 745, ramH = 150, ramY = 46, cap = e.mach.gb * 2 ** 30;
     let y = ramY + ramH;
     const blocks = e.stages.filter(s => isModel(s.item)).map((s, k) => {
-      const h = Math.max(3, Math.min(ramH, memNeed(s.item) / cap * ramH)); y -= h;
-      return `<rect class="lab-ramblk c${k % 4}" x="196" y="${y.toFixed(1)}" width="58" height="${h.toFixed(1)}" rx="3"><title>${esc(s.item.name)} · ${gb(memNeed(s.item))}</title></rect>`;
+      const h = Math.max(3, Math.min(ramH, memNeed(s.item, e.mach.id) / cap * ramH)); y -= h;
+      return `<rect class="lab-ramblk c${k % 4}" x="196" y="${y.toFixed(1)}" width="58" height="${h.toFixed(1)}" rx="3"><title>${esc(s.item.name)} · ${gb(memNeed(s.item, e.mach.id))}</title></rect>`;
     }).join("");
     const budY = ramY + ramH * .25, toLoad = e.stages.reduce((t, s) => t + (isModel(s.item) ? s.item.bytes : 0), 0);
     const pts = [370, ...xs, outX];
@@ -449,14 +462,14 @@
           <div class="lab-h"><span class="lab-kick">Simulation</span><button type="button" class="lab-btn go" data-run>▶ Run simulation</button></div>
           <div class="lab-sysw">${sysSvg(e)}</div>
           <div class="lab-grade">${gaugeSvg(grade(e), false)}<ul class="lab-parts">${grade(e).parts.map(([n, v, m]) => `<li class="lab-part"><span>${esc(n)}</span><b>${Math.round(v)}/${m}</b><em><i style="width:${v / m * 100}%"></i></em></li>`).join("")}</ul></div>
-          <div class="lab-pipe">${e.stages.length ? e.stages.map((s, k) => `${k ? '<i class="lab-wire"><b></b></i>' : ""}<div class="lab-node" data-k="${k}"><span class="lab-g">${esc(glyph(s.item.kind))}</span><b>${esc(s.item.name)}</b><small>${esc(label(s.item.kind))} · ${gb(s.item.bytes)}${s.measured ? ' · <span class="lab-meas">measured</span>' : ""}</small><em data-t="${k}">${secs(s.s)}</em></div>`).join("") : '<p class="lab-mut">Choose parts to see the pipeline.</p>'}</div>
+          <div class="lab-pipe">${e.stages.length ? e.stages.map((s, k) => `${k ? '<i class="lab-wire"><b></b></i>' : ""}<div class="lab-node" data-k="${k}"><span class="lab-g">${esc(glyph(s.item.kind))}</span><b>${esc(s.item.name)}</b><small>${esc(label(s.item.kind))} · ${gb(s.item.bytes)}${s.measured ? ' · <span class="lab-meas">measured</span>' : s.tps ? ' · <span class="lab-mut">estimate</span>' : ""}</small><em data-t="${k}">${secs(s.s)}</em></div>`).join("") : '<p class="lab-mut">Choose parts to see the pipeline.</p>'}</div>
           <div class="lab-stats">
             <div><span>Per request (warm)</span><b data-n="total">${e.noSpeed ? "no estimate" : secs(e.total)}</b></div>
             <div><span>First load off the A1${e.stages.some(s => s.loadMeasured) ? " · measured" : ""}</span><b>${secs(e.firstLoad)}</b></div>
             <div><span>Peak memory</span><b class="${e.peak > e.budget ? "bad" : ""}">${gb(e.peak)}</b></div>
             <div><span>Runtimes</span><b>${esc(e.runtimes.join(" + ") || "—")}</b></div></div>
           <div class="lab-mem" aria-label="Memory use against the usable budget">
-            ${e.stages.filter(s => isModel(s.item)).map((s, k) => `<i style="width:${Math.min(100, memNeed(s.item) / (e.mach.gb * 2 ** 30) * 100)}%" class="c${k % 4}" title="${esc(s.item.name)} ${gb(memNeed(s.item))}"></i>`).join("")}
+            ${e.stages.filter(s => isModel(s.item)).map((s, k) => `<i style="width:${Math.min(100, memNeed(s.item, e.mach.id) / (e.mach.gb * 2 ** 30) * 100)}%" class="c${k % 4}" title="${esc(s.item.name)} ${gb(memNeed(s.item, e.mach.id))}"></i>`).join("")}
             <span class="lab-budget" style="left:75%"></span></div>
           <div class="lab-memleg"><span>${gb(e.peak)} of ${e.mach.gb} GB</span><span>75% usable line</span></div>
           <ol class="lab-log" aria-live="polite">${e.stages.map(s => `<li><b>${esc(s.slot.label)}</b> ${esc(s.what)} <em>${secs(s.s)}</em></li>`).join("")}</ol>

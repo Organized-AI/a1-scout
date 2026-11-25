@@ -34,6 +34,7 @@
   if (tab !== "board" && tab !== "battle") tab = "board";
   let battle = null, reveal = null, bErr = null, bBusy = false;
   let callFn = null, rerenderFn = () => {};
+  let headroomOn = store.get("a1-bench-headroom", false) === true;   // the Headroom toggle swaps this body for HeadroomView
 
   function load(call) {
     callFn = call || callFn;
@@ -144,14 +145,18 @@
 
   // Embedded in the Bench tab's job view: the job picks the suite, so the hero and suite chips are hidden.
   function setSuite(id) { if (SUITES[id] && id !== suite) { suite = id; store.set("a1-bench-suite", suite); battle = null; reveal = null; bErr = null; } }
+  // The Headroom toggle sits above the Bench body; it is only there when headroom.js is loaded.
+  const headroomToggle = () => window.HeadroomView ? `<div class="bn-modes"><button type="button" class="bn-tab bn-hr" data-headroom aria-pressed="${headroomOn}">Headroom</button></div>` : "";
   function html(opts = {}) {
     if (opts.suite) setSuite(opts.suite);
+    if (headroomOn && window.HeadroomView) return `<div class="bn${opts.embedded ? " bn-embed" : ""}">${headroomToggle()}${window.HeadroomView.html({ embedded: true })}</div>`;
     const counts = Object.fromEntries((data?.suites || []).map(s => [s.id, s.models]));
     const machines = data?.machines || [];
     return `<div class="bn${opts.embedded ? " bn-embed" : ""}">
       ${opts.embedded ? "" : `<header class="bn-hero"><span class="bn-kick">Bench · measured on your Macs</span>
         <h2>Which model actually does the job?</h2>
         <p>Every number here came from a real run off the A1: one model loaded at a time, the same synthetic tasks, scored by code. The Lab uses these numbers in place of its estimates once a model has been benchmarked.</p></header>`}
+      ${headroomToggle()}
       <div class="bn-tabs" role="tablist" aria-label="Bench views">
         <button type="button" role="tab" class="bn-tab" data-tab="board" aria-selected="${tab === "board"}">Leaderboard</button>
         <button type="button" role="tab" class="bn-tab" data-tab="battle" aria-selected="${tab === "battle"}">Blind battle</button></div>
@@ -222,6 +227,9 @@
     rerenderFn = rerender; callFn = call || callFn;
     const root = $(".bn"); if (!root) return;
     if (!data && !loading) load().then(rerender);
+    const hb = $("[data-headroom]", root);
+    if (hb) hb.onclick = () => { headroomOn = !headroomOn; store.set("a1-bench-headroom", headroomOn); if (headroomOn) window.HeadroomView?.show?.(); rerender(); };
+    if (headroomOn && window.HeadroomView) { window.HeadroomView.wire(first, rerender, callFn); return; }
     $$("[data-tab]", root).forEach(b => b.onclick = () => { tab = b.dataset.tab; store.set("a1-bench-tab", tab); rerender(); if (tab === "battle" && !battle && !bBusy) nextBattle(); else if (tab === "board") animateBoard(root); });
     $$("[data-suite]", root).forEach(b => b.onclick = () => { suite = b.dataset.suite; store.set("a1-bench-suite", suite); battle = null; reveal = null; bErr = null;
       rerender(); if (tab === "battle") nextBattle(); else animateBoard($(".bn")); });
@@ -307,6 +315,8 @@
   .bn-best h3{font:600 clamp(17px,2.4vw,21px)/1.2 "IBM Plex Mono",monospace;margin:4px 0;overflow-wrap:anywhere}
   .bn-best p{margin:0 0 4px;font-size:14px}.bn-best small{color:var(--mute);font-size:12px;line-height:1.45;display:block}
   .bn-pick{font:600 10.5px "IBM Plex Mono",monospace;font-style:normal;color:var(--accent);white-space:nowrap}
+  .bn-modes{display:flex;gap:6px;align-items:center}
+  .bn-hr[aria-pressed=true]{background:var(--brand);color:var(--on-brand);border-color:var(--brand)}
   `;
   document.head.appendChild(css);
 })();
