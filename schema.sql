@@ -89,3 +89,15 @@ CREATE INDEX IF NOT EXISTS bench_considers_machine ON bench_considers(machine_id
 -- bench_consider_checks: when a real bench run arrives for a considered Mac, how far the estimate was from it.
 CREATE TABLE IF NOT EXISTS bench_consider_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, consider_id INTEGER NOT NULL,
   machine_id TEXT NOT NULL, suite TEXT NOT NULL, model TEXT NOT NULL, est_tok_s REAL, measured_tok_s REAL, error_pct REAL, created TEXT NOT NULL);
+
+-- Agent Headroom on the Bench (POST /api/headroom/*, src/headroom.js). Also created on first use by the Worker.
+-- headroom_plans: one estimate per (machine, test, arrangement) planned by `agent.py headroom plan`. Never "measured".
+CREATE TABLE IF NOT EXISTS headroom_plans (id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, ram_gb REAL,
+  arrangement TEXT NOT NULL, test TEXT NOT NULL, model_id TEXT, quant TEXT, context_tokens INTEGER, total_bytes INTEGER,
+  status TEXT NOT NULL, warnings TEXT, headroom_sha TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS headroom_plans_key ON headroom_plans(machine, test, arrangement, id);
+-- headroom_runs: one measured run per test on a Mac. uid makes a re-post a no-op. JSON columns hold the agent's objects.
+CREATE TABLE IF NOT EXISTS headroom_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT UNIQUE, machine TEXT NOT NULL,
+  test TEXT NOT NULL, status TEXT NOT NULL, result_id TEXT, selection TEXT, metrics TEXT, memory TEXT, warnings TEXT,
+  server_version TEXT, replay TEXT, output_policy TEXT, headroom_sha TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS headroom_runs_key ON headroom_runs(machine, test, id);

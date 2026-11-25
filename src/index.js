@@ -1,5 +1,6 @@
 import { waitlistApi, waitlistList, waitlistOwner } from "./waitlist.js";
 import { considerApi, recordConsiderCheck } from "./consider.js";
+import { headroomApi } from "./headroom.js";
 import { sessionsApi, sessionOrders, sessionAlerts, workIndex, workBoost } from "./sessions.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
@@ -783,6 +784,7 @@ async function api(req, env, url, ctx) {
   if (p === "/api/waitlist" && req.method === "GET") return waitlistList(env);
   if (p.startsWith("/api/waitlist/")) { const o = await waitlistOwner(req, env, url, ctx); if (o) return o; }
   if (p.startsWith("/api/bench/")) return benchApi(req, env, url, p);
+  if (p === "/api/headroom" || p.startsWith("/api/headroom/")) return headroomApi(req, env, url, p, { json, now });
   const sess = await sessionsApi(req, env, url, p, { kvGet, kvSet });
   if (sess) return sess;
 
