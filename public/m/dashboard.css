@@ -19,3 +19,28 @@
 #phone-panel select{appearance:none;height:48px}
 .foot{flex-wrap:wrap;gap:8px}
 .foot a{display:inline-flex;align-items:center;min-height:44px}
+/* Speed Lab: one Mac per card, prompt sizes down the card. Nothing here is wider than the card. */
+.sl-card h3{font-size:18px}
+.sl-model{font:500 14px "IBM Plex Mono",monospace;margin:8px 0 0;overflow-wrap:anywhere}
+.sl-card .phone-chips{margin:10px 0 0}
+.sl-size{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+.sl-size h4{font:600 13px "IBM Plex Mono",monospace;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 8px}
+.sl-size dl{margin:0;display:grid;gap:10px}
+.sl-metric{display:grid;grid-template-columns:88px minmax(0,1fr) minmax(0,1fr);gap:4px 10px;align-items:baseline}
+.sl-metric dt{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.sl-metric dd{margin:0;min-width:0;font:400 13px "IBM Plex Sans",system-ui,sans-serif;color:var(--mute);overflow-wrap:anywhere}
+.sl-val b{font:600 16px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;color:var(--ink)}
+.sl-est small{font-size:12px}
+.sl-est b{font:600 14px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;color:var(--accent)}
+.sl-bar{grid-column:1/-1;height:6px;border-radius:3px;background:var(--chip);overflow:hidden}
+.sl-bar i{display:block;height:100%;background:var(--brand);border-radius:3px}
+.sl-notes{font-size:12.5px;line-height:1.45;color:var(--mute);margin:10px 0 0}
+.sl-problem{color:var(--warn);font-size:14px;margin:4px 0 0;overflow-wrap:anywhere}
+.sl-compare{border-top:1px solid var(--line);margin-top:14px}
+.sl-compare summary{font:600 14px "IBM Plex Mono",monospace;display:flex;align-items:center}
+.sl-pairs{gap:6px!important}
+.sl-pair{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) minmax(0,1fr);gap:8px;align-items:baseline}
+.sl-pair dt{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.sl-pair dd{margin:0;font:500 14px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.sl-heads dd{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+#phone-panel code{font:13px "IBM Plex Mono",monospace;overflow-wrap:anywhere}

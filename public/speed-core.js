@@ -90,5 +90,6 @@
       transfer_seconds: round(transfer), measured: false, why: null,
       basis: "estimated compatible-cache transfer each turn", cache_format: cache.format, link_gbps: gbps, link_efficiency: efficiency };
   }
-  root.SpeedCore = Object.freeze({ DEFAULT_SPECS, MACHINE_CHIPS, WORKLOADS, estimateSpeed, splitEstimate, matches });
+  // phaseEstimate is the per-phase estimate estimateSpeed is built from, exported so a view can ask for any prompt size.
+  root.SpeedCore = Object.freeze({ DEFAULT_SPECS, MACHINE_CHIPS, WORKLOADS, estimateSpeed, splitEstimate, matches, phaseEstimate });
 })(typeof window !== "undefined" ? window : globalThis);

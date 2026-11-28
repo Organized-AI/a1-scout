@@ -1,7 +1,7 @@
 (() => {
   const panel = document.getElementById("phone-panel");
   const nav = document.getElementById("phone-nav");
-  const tabs = { home: "A1", picks: "Picks", sessions: "Coding", catalog: "Catalog", notes: "Notes", jobs: "Jobs", more: "More" };
+  const tabs = { home: "A1", picks: "Picks", sessions: "Coding", catalog: "Catalog", notes: "Notes", jobs: "Jobs", speed: "Speed Lab", more: "More" };
   let active = "home", version = 0, pickStatus = "new", pickKind = "all", picks = [], counts = {}, offset = 0, more = false;
   const html = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
   const post = (path, body) => call(path, { method: "POST", body: JSON.stringify(body) });
@@ -27,6 +27,7 @@
     if (active === "notes") return loadNotes(current);
     if (active === "jobs") return loadJobs(current);
     if (active === "more") return loadMore(current);
+    if (active === "speed") return window.PhoneSpeed.mount(panel, call, () => current === version);
     if (active === "picks") {
       const [rows, tally] = await Promise.all([fetchPicks(0), call("/api/picks/counts")]);
       if (current !== version) return;
