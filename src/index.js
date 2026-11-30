@@ -1,5 +1,6 @@
 import { waitlistApi, waitlistList, waitlistOwner } from "./waitlist.js";
 import { sessionsApi, sessionOrders, sessionAlerts, workIndex, workBoost } from "./sessions.js";
+import { hubSearch, hubFiles, fillDates, RECENT_ORDER } from "./hub.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
 // actually building, stores picks in D1, serves them to the Mac agent that fills the
@@ -280,7 +281,7 @@ async function addCodePick(env, repo, { theme, note, source, status }) {
   const c = {
     id, kind: "code", repo: info.full_name || repo, sha: head?.sha || null, title: info.description || null, summary: note || null,
     extra: { added: "chat", source: "github", branch: info.default_branch, language: info.language || null },
-    size_bytes: info.size ? info.size * 1024 : null, likes: info.stargazers_count, trending: 0, lastModified: info.pushed_at,
+    size_bytes: info.size ? info.size * 1024 : null, likes: info.stargazers_count, trending: 0, lastModified: info.pushed_at, created: info.created_at,
     gated: "false", license: info.license?.spdx_id && info.license.spdx_id !== "NOASSERTION" ? info.license.spdx_id : null, mlx: false,
     theme: THEMES.some(t => t.id === theme) ? theme : "agents",
   };
@@ -313,6 +314,7 @@ async function treeSize(env, kind, repo, sha, include = []) {
   return total;
 }
 const qs = (base, expand) => { const p = new URLSearchParams(base); expand.forEach(e => p.append("expand[]", e)); return p; };
+const HUB_DEPS = { hf, qs };
 
 function modelBytes(m) {
   const p = m.safetensors?.parameters;
@@ -360,6 +362,7 @@ function scoreCandidate(c, weight) {
 // Added on request; each carries the theme its uploads belong to. KV `watch_authors` (same shape) adds more without a deploy.
 export const WATCHED_AUTHORS = [
   { author: "chaoliangUNSW", theme: "decisions", note: "Jev-style decision models (MLX, GGUF), decision datasets and demos" },
+  { author: "prism-ml", theme: "agents", note: "Ternary Bonsai: 2-bit tool-calling models for on-device use (GGUF, MLX)" },
 ];
 
 async function collect(env, weights) {
@@ -377,33 +380,33 @@ async function collect(env, weights) {
     for (const q of t.models) {
       const author = q.author === undefined ? "mlx-community" : q.author;
       const params = qs({ search: q.search, sort: "trendingScore", limit: "12", ...(author ? { author } : {}) },
-        ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "library_name", "tags"]);
+        ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "createdAt", "library_name", "tags"]);
       run(hf(`/models?${params}`, env), list => list.forEach(m => add({
         id: `model:${m.id}`, kind: "model", repo: m.id, sha: m.sha, title: null,
         summary: m.pipeline_tag || null, extra: { pipeline: m.pipeline_tag, library: m.library_name },
-        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified,
+        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified, created: m.createdAt,
         gated: String(m.gated), license: m.cardData?.license || null,
         mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") || m.id.startsWith("mlx-community/"),
       }, t.id)));
     }
     for (const search of t.datasets) {
-      const params = qs({ search, sort: "trendingScore", limit: "10" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "description", "tags"]);
+      const params = qs({ search, sort: "trendingScore", limit: "10" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "createdAt", "description", "tags"]);
       run(hf(`/datasets?${params}`, env), list => list.filter(d => {
         const langs = (d.tags || []).filter(t => t.startsWith("language:"));
         return !langs.length || langs.includes("language:en");
       }).forEach(d => add({
         id: `dataset:${d.id}`, kind: "dataset", repo: d.id, sha: d.sha, title: null,
         summary: (d.description || "").replace(/\s+/g, " ").trim().slice(0, 280) || null, extra: {},
-        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified,
+        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified, created: d.createdAt,
         gated: String(d.gated), license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null,
       }, t.id)));
     }
     for (const search of t.spaces) {
-      const params = qs({ search, sort: "trendingScore", limit: "8" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "cardData"]);
+      const params = qs({ search, sort: "trendingScore", limit: "8" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "createdAt", "cardData"]);
       run(hf(`/spaces?${params}`, env), list => list.forEach(s => add({
         id: `space:${s.id}`, kind: "space", repo: s.id, sha: s.sha, title: s.cardData?.title || null,
         summary: s.cardData?.short_description || null, extra: { sdk: s.sdk, emoji: s.cardData?.emoji },
-        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified,
+        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified, created: s.createdAt,
         gated: "false", license: s.cardData?.license || null,
       }, t.id)));
     }
@@ -416,26 +419,26 @@ async function collect(env, weights) {
   for (const w of watched) {
     const theme = THEMES.some(t => t.id === w.theme) ? w.theme : "agents";
     const tag = { watched: w.author };
-    run(hf(`/models?${qs({ author: w.author, sort: "lastModified", limit: "50" }, ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "library_name", "tags"])}`, env),
+    run(hf(`/models?${qs({ author: w.author, sort: "lastModified", limit: "50" }, ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "createdAt", "library_name", "tags"])}`, env),
       list => list.forEach(m => add({
         id: `model:${m.id}`, kind: "model", repo: m.id, sha: m.sha, title: null,
         summary: m.pipeline_tag || null, extra: { pipeline: m.pipeline_tag, library: m.library_name, ...tag },
-        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified,
+        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified, created: m.createdAt,
         gated: String(m.gated), license: m.cardData?.license || null,
         mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") || /mlx/i.test(m.id),
       }, theme)));
-    run(hf(`/datasets?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "description"])}`, env),
+    run(hf(`/datasets?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "createdAt", "description"])}`, env),
       list => list.forEach(d => add({
         id: `dataset:${d.id}`, kind: "dataset", repo: d.id, sha: d.sha, title: null,
         summary: (d.description || "").replace(/\s+/g, " ").trim().slice(0, 280) || null, extra: { ...tag },
-        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified,
+        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified, created: d.createdAt,
         gated: String(d.gated), license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null,
       }, theme)));
-    run(hf(`/spaces?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "cardData"])}`, env),
+    run(hf(`/spaces?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "createdAt", "cardData"])}`, env),
       list => list.forEach(s => add({
         id: `space:${s.id}`, kind: "space", repo: s.id, sha: s.sha, title: s.cardData?.title || null,
         summary: s.cardData?.short_description || null, extra: { sdk: s.sdk, emoji: s.cardData?.emoji, ...tag },
-        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified,
+        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified, created: s.createdAt,
         gated: "false", license: s.cardData?.license || null,
       }, theme)));
   }
@@ -453,7 +456,7 @@ async function collect(env, weights) {
     add({
       id: `paper:${p.id}`, kind: "paper", repo: p.id, sha: null, title: p.title,
       summary: (p.summary || "").replace(/\s+/g, " ").trim().slice(0, 400), extra: { github: p.githubRepo || null },
-      size_bytes: null, likes: p.upvotes || 0, trending: 0, lastModified: p.publishedAt, gated: "false", license: null,
+      size_bytes: null, likes: p.upvotes || 0, trending: 0, lastModified: p.publishedAt, created: p.publishedAt, gated: "false", license: null,
       kwHits: best.n, kwWords: best.words,
     }, best.t);
   }));
@@ -477,13 +480,15 @@ async function collect(env, weights) {
   return { candidates: [...out.values()], errors: results.filter(r => r && r.error).map(r => r.error) };
 }
 
+// Hub dates ride in extra (no schema change): created orders the "recent" sort, modified is shown on the row.
+const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.created } : {}), ...(c.lastModified ? { modified: c.lastModified } : {}) });
 function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new") {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary, extra=excluded.extra, sha=excluded.sha,
       size_bytes=COALESCE(excluded.size_bytes, picks.size_bytes), score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
       matched_repos=excluded.matched_repos, license=excluded.license, gated=excluded.gated, flags=excluded.flags, last_seen=excluded.last_seen`)
-    .bind(c.id, c.kind, c.title ?? null, c.summary ?? null, JSON.stringify(c.extra || {}), c.repo, c.sha ?? null, c.size_bytes ?? null,
+    .bind(c.id, c.kind, c.title ?? null, c.summary ?? null, JSON.stringify(withDates(c)), c.repo, c.sha ?? null, c.size_bytes ?? null,
       score, c.theme, JSON.stringify(reasons), JSON.stringify(matched), c.license ?? null, c.gated ?? null, JSON.stringify(flags), status, ts, ts);
 }
 
@@ -575,21 +580,21 @@ async function expandCollection(env, pick) {
     let c = { id: `${it.type}:${it.id}`, kind: it.type, repo: it.id, theme: pick.theme, extra: { from_collection: pick.repo }, gated: "false" };
     try {
       if (it.type === "model") {
-        const m = await hf(`/models/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "library_name", "tags", "pipeline_tag"])}`, env);
+        const m = await hf(`/models/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "library_name", "tags", "pipeline_tag"])}`, env);
         Object.assign(c, { sha: m.sha, size_bytes: m.usedStorage || null, gated: String(m.gated), license: m.cardData?.license || null,
-          likes: m.likes, lastModified: m.lastModified, summary: m.pipeline_tag || null,
+          likes: m.likes, lastModified: m.lastModified, created: m.createdAt, summary: m.pipeline_tag || null,
           mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") });
       } else if (it.type === "dataset") {
-        const d = await hf(`/datasets/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified"])}`, env);
-        Object.assign(c, { sha: d.sha, size_bytes: d.usedStorage || null, gated: String(d.gated), likes: d.likes, lastModified: d.lastModified,
+        const d = await hf(`/datasets/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt"])}`, env);
+        Object.assign(c, { sha: d.sha, size_bytes: d.usedStorage || null, gated: String(d.gated), likes: d.likes, lastModified: d.lastModified, created: d.createdAt,
           license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null });
       } else if (it.type === "space") {
         const s = await hf(`/spaces/${it.id}`, env);
-        Object.assign(c, { sha: s.sha, title: s.cardData?.title, summary: s.cardData?.short_description, likes: s.likes, lastModified: s.lastModified,
+        Object.assign(c, { sha: s.sha, title: s.cardData?.title, summary: s.cardData?.short_description, likes: s.likes, lastModified: s.lastModified, created: s.createdAt,
           license: s.cardData?.license || null, sdk: s.sdk, extra: { ...c.extra, sdk: s.sdk } });
       } else if (it.type === "paper") {
         const p = await hf(`/papers/${it.id}`, env);
-        Object.assign(c, { title: p.title, summary: (p.summary || "").slice(0, 400), likes: p.upvotes || 0, lastModified: p.publishedAt });
+        Object.assign(c, { title: p.title, summary: (p.summary || "").slice(0, 400), likes: p.upvotes || 0, lastModified: p.publishedAt, created: p.publishedAt });
       }
     } catch { /* keep the bare item; the Mac agent resolves size at download time */ }
     const { score, reasons, flags } = scoreCandidate(c, 0.6);
@@ -805,7 +810,7 @@ async function api(req, env, url, ctx) {
     const status = sel("status"), kind = sel("kind");
     if (kind && !PICK_KINDS.includes(kind)) return json({ error: `kind must be one of ${PICK_KINDS.join("|")}` }, 400);
     const sort = url.searchParams.get("sort") || "score";
-    if (!["score", "type"].includes(sort)) return json({ error: "sort must be score|type" }, 400);
+    if (!["score", "type", "recent"].includes(sort)) return json({ error: "sort must be score|type|recent" }, 400);
     // Without limit the old caps stay (300 with a status, 400 without): the Mac agent reads these lists unpaged.
     const limit = int("limit", status ? 300 : 400), offset = int("offset", 0);
     if (!(limit >= 1 && limit <= PICKS_MAX_LIMIT)) return json({ error: `limit must be 1-${PICKS_MAX_LIMIT}` }, 400);
@@ -813,7 +818,8 @@ async function api(req, env, url, ctx) {
     const where = [status && "status=?", kind && "kind=?"].filter(Boolean);
     // id breaks score ties, so pages never overlap or skip a row
     const byStatus = status ? "" : "CASE status WHEN 'approved' THEN 0 WHEN 'new' THEN 1 WHEN 'stashed' THEN 2 ELSE 3 END, ";
-    const order = (sort === "type" ? KIND_RANK + ", " : "") + byStatus + "score DESC, id";
+    // recent: newest on the Hub first across every status (no approved-first grouping), id breaking ties the same way
+    const order = sort === "recent" ? RECENT_ORDER : (sort === "type" ? KIND_RANK + ", " : "") + byStatus + "score DESC, id";
     let rows = (await env.DB.prepare(`SELECT * FROM picks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .bind(...[status, kind].filter(Boolean), limit, offset).all()).results.map(shapePick);
     // An agent that can't honor include lists would download whole repos (Gemma Scope is hundreds of GB): hold those back.
@@ -841,9 +847,23 @@ async function api(req, env, url, ctx) {
     await env.DB.prepare("UPDATE picks SET status=? WHERE id=?").bind(status, id).run();
     return json({ ok: true });
   }
+  // The Hub as it is now: search by name, owner/name or a pasted link; results say which are already picks.
+  if (p === "/api/hub/search" && req.method === "GET") {
+    const g = k => url.searchParams.get(k) || "";
+    const r = await hubSearch(env, HUB_DEPS, { q: g("q"), kind: g("kind"), sort: g("sort"), format: g("format"), limit: g("limit") })
+      .catch(e => ({ error: `Hugging Face didn't answer: ${e.message}`, status: 502 }));
+    return r.error ? json({ error: r.error }, r.status) : json(r);
+  }
+  if (p === "/api/hub/files" && req.method === "GET") {
+    const r = await hubFiles(env, HUB_DEPS, { repo: url.searchParams.get("repo"), kind: url.searchParams.get("kind") || "model" })
+      .catch(e => ({ error: `Hugging Face didn't answer: ${e.message}`, status: 502 }));
+    return r.error ? json({ error: r.error }, r.status) : json(r);
+  }
+  // Hub dates for picks saved before they were kept, a batch per call; the page repeats it until left is 0.
+  if (p === "/api/picks/dates" && req.method === "POST") return json(await fillDates(env, HUB_DEPS));
   // Add a specific Hub repo as a pick (from chat or the page). It lands as "new" for review.
   if (p === "/api/picks/add" && req.method === "POST") {
-    const { repo, kind, theme, note, source, status, include } = await req.json();
+    const { repo, kind, theme, note, source, status, include, via } = await req.json();
     if (kind === "code") {
       if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return json({ error: "code repo must be owner/name on GitHub" }, 400);
       return json(await addCodePick(env, repo, { theme, note, source, status }));
@@ -851,17 +871,17 @@ async function api(req, env, url, ctx) {
     if (!repo || !["model", "dataset", "space"].includes(kind)) return json({ error: "repo and kind (model|dataset|space|code) required" }, 400);
     const existing = await env.DB.prepare("SELECT status FROM picks WHERE id=?").bind(`${kind}:${repo}`).first();
     if (existing?.status === "stashed") return json({ ok: true, id: `${kind}:${repo}`, already: "stashed" });
-    const fields = kind === "model" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "library_name", "tags", "trendingScore"]
-      : kind === "dataset" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "tags", "trendingScore"]
-      : ["usedStorage", "sha", "cardData", "likes", "lastModified", "sdk", "trendingScore"];
+    const fields = kind === "model" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "library_name", "tags", "trendingScore"]
+      : kind === "dataset" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "tags", "trendingScore"]
+      : ["usedStorage", "sha", "cardData", "likes", "lastModified", "createdAt", "sdk", "trendingScore"];
     const info = await hf(`/${kind}s/${repo}?${qs({}, fields)}`, env);
     // An include list downloads only part of a repo (one SAE out of hundreds, one weight format out of six).
     const inc = Array.isArray(include) ? include.filter(g => typeof g === "string" && g && !g.includes("..")).slice(0, 20) : [];
     const sized = await treeSize(env, kind, repo, info.sha, inc).catch(() => null);
     const c = {
       id: `${kind}:${repo}`, kind, repo, sha: info.sha, title: info.cardData?.title || null, summary: note || null,
-      extra: { added: "chat", sdk: info.sdk, ...(inc.length ? { include: inc } : {}) }, size_bytes: sized ?? info.usedStorage ?? null,
-      likes: info.likes, trending: info.trendingScore, lastModified: info.lastModified, gated: String(info.gated ?? false),
+      extra: { added: via === "search" ? "search" : "chat", sdk: info.sdk, ...(inc.length ? { include: inc } : {}) }, size_bytes: sized ?? info.usedStorage ?? null,
+      likes: info.likes, trending: info.trendingScore, lastModified: info.lastModified, created: info.createdAt, gated: String(info.gated ?? false),
       license: info.cardData?.license ? [].concat(info.cardData.license).join(",") : null,
       mlx: info.library_name === "mlx" || (info.tags || []).includes("mlx") || repo.startsWith("mlx-community/"),
       theme: THEMES.some(t => t.id === theme) ? theme : "agents",

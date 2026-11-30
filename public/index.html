@@ -86,6 +86,26 @@ button.chip:hover{border-color:var(--accent)}
 .ksort[hidden]{display:none}
 .ksort button{background:var(--chip);border:1px solid var(--line);color:var(--ink);padding:3px 10px;border-radius:999px;cursor:pointer;font:inherit}
 .ksort button:hover{border-color:var(--accent)} .ksort button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.hub{margin:0 0 6px}
+.hub-bar{display:flex;gap:8px;align-items:stretch}
+.hub-bar input{flex:1 1 auto;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--ink);padding:9px 12px;font:14px "IBM Plex Mono",monospace}
+.hub-bar input:focus{outline:none;border-color:var(--accent)}
+.hub-opts{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin:8px 0 10px}
+.hub-opts .kchips{flex:0 1 auto} .hub-opts .ksort{margin-left:auto;flex-wrap:wrap}
+#hub-out.busy{opacity:.45;transition:opacity .15s}
+.hub-note{color:var(--mute);padding:12px 0;font:13px "IBM Plex Mono",monospace}
+.hub-head{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--mute);font:12px "IBM Plex Mono",monospace;margin:4px 0 8px}
+.hub-head .btn{padding:2px 8px}
+.hub-row{display:grid;grid-template-columns:1fr auto;gap:14px;align-items:start;background:var(--panel);border:1px dashed var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px}
+.hub-row.exact{border-style:solid;border-color:var(--accent)}
+.hub-row .repo{font:600 14px "IBM Plex Mono",monospace;word-break:break-all} .hub-row .repo a{color:inherit}
+.hub-row .meta{color:var(--mute);font-size:12px;margin-top:3px} .hub-row .summ{font-size:13px;margin-top:6px;color:var(--mute)}
+.hub-row .acts{align-items:stretch;text-align:center}
+.hub-files{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+.hub-file{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:5px 0;font-size:12px}
+.hub-file code{flex:1 1 220px;word-break:break-all;font:12px "IBM Plex Mono",monospace} .hub-file span{color:var(--mute);font:12px "IBM Plex Mono",monospace;min-width:64px;text-align:right}
+.hub-file .btn{padding:3px 9px}
+@media (max-width:640px){.hub-row{grid-template-columns:1fr}.hub-row .acts{flex-direction:row;flex-wrap:wrap}.hub-opts .ksort{margin-left:0}}
 .kgroup{display:flex;gap:8px;align-items:baseline;font:500 12px "IBM Plex Mono",monospace;color:var(--mute);letter-spacing:.08em;text-transform:uppercase;margin:16px 0 8px}
 .kgroup:first-child{margin-top:4px} .kgroup b{font-weight:500;font-variant-numeric:tabular-nums}
 .kchip{background:var(--chip);border:1px solid var(--line);color:var(--ink);padding:3px 10px;border-radius:999px;cursor:pointer;font:500 12px "IBM Plex Mono",monospace}
@@ -299,6 +319,7 @@ details.st-m pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 "IBM
 <script src="bench.js"></script>
 <script src="consider.js"></script>
 <script src="sessions.js"></script>
+<script src="hub.js"></script>
 <script>
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 let token = ""; try { token = localStorage.getItem("a1-scout-token") || ""; } catch {}
@@ -308,8 +329,10 @@ const START_VIEW = (() => { try { const v = new URLSearchParams(location.search)
 let view = START_VIEW, state = null, picks = [], catalog = null, filter = "new", path = [], selected = null;
 // Scout's list is its own server query (status x type, paged); `picks` stays the all-status list for Bench and the Lab.
 // scoutPicks is null until loaded; pickCounts is the last /api/picks/counts; the seq numbers drop superseded responses.
-// pickSort "type" groups the all-types list by type (?sort=type); the choice is remembered in this browser.
-let pickSort = (() => { try { return localStorage.getItem("a1-scout-pick-sort") === "type" ? "type" : "score"; } catch { return "score"; } })();
+// pickSort: "recent" (newest on the Hub first, the default), "score" (best match first) or "type" (the all-types list
+// grouped by type). The choice is remembered in this browser, under a new key so everyone starts on recent.
+const PICK_SORTS = { recent: "newest", score: "score", type: "type" };
+let pickSort = (() => { try { const v = localStorage.getItem("a1-scout-picks-sort"); return Object.hasOwn(PICK_SORTS, v) ? v : "recent"; } catch { return "recent"; } })();
 let kindFilter = "all", scoutPicks = null, scoutErr = "", scoutFull = false, pickCounts = null, scoutSeq = 0, countsSeq = 0;
 const gb = b => b == null ? "size ?" : b >= 1e12 ? (b/1e12).toFixed(2)+" TB" : b >= 1e9 ? (b/1e9).toFixed(1)+" GB" : b >= 1e6 ? (b/1e6).toFixed(0)+" MB" : (b/1e3).toFixed(0)+" KB";
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -792,10 +815,12 @@ function scoutView() {
   <div class="section">What the repos are building</div>
   <div class="themes">${state.themes.slice().sort((a,b)=>b.weight-a.weight).map(t=>`<div class="theme"><div>${esc(t.label)}</div>
     <div class="bar"><i data-w="${t.weight}"></i></div><small>${t.repos.slice(0,6).map(esc).join(" · ")||"no matching repos"}</small></div>`).join("")}</div>
+  <div class="section">Search Hugging Face</div>
+  ${HubSearch.html(kindFilter)}
   <div class="section">Picks</div>
   <div class="tabs">${PICK_STATUSES.map(f=>`<button class="tab" data-f="${f}" aria-pressed="${f===filter}">${f}${f!=="all"?` <span class="tn">${+c[f]||0}</span>`:""}</button>`).join("")}</div>
   <div class="krow"><div class="kchips" id="kchips" role="group" aria-label="Asset type">${Object.keys(KIND_CHIP).filter(showKind).map(chipHtml).join("")}</div>
-   <span class="ksort" id="ksort" role="group" aria-label="Sort picks"${kindFilter === "all" ? "" : " hidden"}>sort ${["score", "type"].map(s => `<button type="button" data-sort="${s}" aria-pressed="${s === pickSort}">${s}</button>`).join("")}</span></div>
+   <span class="ksort" id="ksort" role="group" aria-label="Sort picks">sort ${Object.entries(PICK_SORTS).map(([s, label]) => `<button type="button" data-sort="${s}" aria-pressed="${s === sortNow()}"${s === "type" && kindFilter !== "all" ? " hidden" : ""}>${label}</button>`).join("")}</span></div>
   <div id="list">${listHtml()}</div>`;
 }
 // A type chip's count for the selected status: status "all" reads by_kind and total. Null until the first counts arrive.
@@ -817,6 +842,8 @@ function listHtml() {
 // Sorted by type, a heading opens each type's run of rows with its exact count for the status tab.
 // prev is the kind of the row just above (for an appended page), so a type split across pages isn't headed twice.
 const grouped = () => pickSort === "type" && kindFilter === "all";
+// The sort in force: "type" only means something across all types, so one type on its own falls back to score.
+const sortNow = () => pickSort === "type" && kindFilter !== "all" ? "score" : pickSort;
 const groupHead = k => `<div class="kgroup" data-kg="${esc(k)}"><span>${esc(KIND_CHIP[k] || k)}</span><b>${kindCount(k) ?? ""}</b></div>`;
 function rowsHtml(rows, prev = null) {
   if (!grouped()) return rows.map(row).join("");
@@ -836,7 +863,7 @@ function picksUrl(offset) {
   const q = new URLSearchParams();
   if (filter !== "all") q.set("status", filter);
   if (kindFilter !== "all") q.set("kind", kindFilter);
-  if (grouped()) q.set("sort", "type");
+  q.set("sort", sortNow());
   q.set("include_ok", "1"); q.set("limit", PICKS_PAGE); q.set("offset", offset);
   return `/api/picks?${q}`;
 }
@@ -856,7 +883,24 @@ async function fetchPicks() {
   if (seq !== scoutSeq) return false;
   if (Array.isArray(rows)) { scoutPicks = rows; scoutErr = ""; scoutFull = rows.length >= PICKS_PAGE; }
   else { scoutPicks = []; scoutErr = listError(rows); scoutFull = false; }
+  if (sortNow() === "recent" && scoutPicks.some(needsDate)) fillDates();
   return true;
+}
+// Picks saved before Hub dates were kept sort by the day Scout found them. Under "newest", the Worker reads their Hub
+// dates a batch at a time (POST /api/picks/dates); when it is done the list reloads once in true release order.
+const needsDate = p => ["model", "dataset", "space"].includes(p.kind) && !p.extra?.created && !p.extra?.no_date;
+let datesRunning = false;
+async function fillDates() {
+  if (datesRunning) return; datesRunning = true;
+  let any = false;
+  try {
+    for (let i = 0; i < 40; i++) {
+      const r = await call("/api/picks/dates", { method: "POST" });
+      if (r?.filled || r?.gone) any = true;
+      if (!r || !(r.left > 0) || !(r.filled + r.gone > 0)) break;      // done, or the Hub is refusing for now
+    }
+  } catch {} finally { datesRunning = false; }
+  if (any && view === "scout" && sortNow() === "recent") refreshList();
 }
 async function refreshCounts() {
   const seq = ++countsSeq, c = await call("/api/picks/counts").catch(() => null);
@@ -897,7 +941,7 @@ function paintCounts() {
 }
 function paintChips() {
   const box = $("#kchips"); if (!box) return;
-  const ks = $("#ksort"); if (ks) { ks.hidden = kindFilter !== "all"; ks.querySelectorAll("[data-sort]").forEach(b => b.setAttribute("aria-pressed", b.dataset.sort === pickSort)); }
+  $$("#ksort [data-sort]").forEach(b => { b.setAttribute("aria-pressed", b.dataset.sort === sortNow()); b.hidden = b.dataset.sort === "type" && kindFilter !== "all"; });
   const code = box.querySelector('[data-kf="code"]');
   if (!code && showKind("code")) {
     box.insertAdjacentHTML("beforeend", chipHtml("code")); wireChips();
@@ -931,11 +975,11 @@ function selectPicks(f, k, btn) {
   $$(".tabs .tab").forEach(b => b.setAttribute("aria-pressed", b.dataset.f === filter));
   paintChips(); syncUrl(); refreshList();
 }
-// Sort by score or by type: remembered in this browser, kept in the URL while Scout shows, fetched from the server.
+// Sort by newest, score or type: remembered in this browser, kept in the URL while Scout shows, fetched from the server.
 function selectSort(s, btn) {
   if (btn && !RM()) gsap.fromTo(btn, { scale: 1 }, { scale: 1.06, duration: .15, yoyo: true, repeat: 1, clearProps: "transform" });
-  if (s === pickSort) return;
-  pickSort = s; try { localStorage.setItem("a1-scout-pick-sort", s); } catch {}
+  if (s === sortNow()) return;
+  pickSort = s; try { localStorage.setItem("a1-scout-picks-sort", s); } catch {}
   paintChips(); syncUrl(); refreshList();
 }
 // The next page (offset = rows loaded) is appended; focus moves to its first row since the button it replaces is gone.
@@ -957,7 +1001,8 @@ async function showMore(btn) {
 // The Scout selection is in the URL only while Scout shows (replaceState, no history entries); other params and the hash stay.
 function syncUrl() {
   const q = new URLSearchParams(location.search), on = view === "scout";
-  const want = { status: on ? filter : null, kind: on && kindFilter !== "all" ? kindFilter : null, sort: on && grouped() ? "type" : null };
+  // newest is the default, so it stays out of the URL
+  const want = { status: on ? filter : null, kind: on && kindFilter !== "all" ? kindFilter : null, sort: on && sortNow() !== "recent" ? sortNow() : null };
   if (q.get("status") === want.status && q.get("kind") === want.kind && q.get("sort") === want.sort) return;
   for (const [k, v] of Object.entries(want)) v == null ? q.delete(k) : q.set(k, v);
   const s = q.toString();
@@ -968,7 +1013,7 @@ function selectionFromUrl() {
   const q = new URLSearchParams(location.search), s = q.get("status"), k = q.get("kind");
   if (PICK_STATUSES.includes(s)) { filter = s; view = "scout"; }
   if (Object.hasOwn(KIND_CHIP, k)) { kindFilter = k; view = "scout"; }
-  if (["score", "type"].includes(q.get("sort"))) { pickSort = q.get("sort"); view = "scout"; }
+  if (Object.hasOwn(PICK_SORTS, q.get("sort"))) { pickSort = q.get("sort"); view = "scout"; }
 }
 // The agent's last check of stashed items against the Hub (runs on every A1 mount).
 function updatesBlock(u) {
@@ -988,6 +1033,9 @@ function hubUrl(p) {
   return p.kind === "dataset" ? `https://huggingface.co/datasets/${p.repo}` : p.kind === "space" ? `https://huggingface.co/spaces/${p.repo}`
     : p.kind === "paper" ? `https://huggingface.co/papers/${p.repo}` : p.kind === "collection" ? `https://huggingface.co/collections/${p.repo}` : `https://huggingface.co/${p.repo}`;
 }
+// When it came out on the Hub (papers: published), or the day Scout found it when the Hub date isn't known yet.
+const shortDay = d => { const t = Date.parse(d || ""); return isNaN(t) ? "" : new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
+const hubDate = p => p.extra?.created ? ` · ${p.kind === "paper" ? "published" : "released"} ${shortDay(p.extra.created)}` : p.first_seen ? ` · found ${shortDay(p.first_seen)}` : "";
 function row(p) {
   const approveLabel = p.kind === "collection" ? "Queue items" : "Approve";
   const btns = p.status === "stashed" ? "" : p.status === "approved"
@@ -996,7 +1044,7 @@ function row(p) {
   const items = p.kind === "collection" && p.extra?.items ? `<div class="meta" style="margin-top:6px">${p.extra.items.slice(0,6).map(i=>`${esc(i.type)}: ${esc(i.id)}`).join(" · ")}${p.extra.items.length>6?" …":""}</div>` : "";
   return `<div class="pick" tabindex="0" role="button" aria-label="Learn about ${esc(p.title || p.repo)}" data-pick="${esc(p.id)}"><div class="score">${Math.round(p.score)}</div>
    <div><div class="repo"><a href="${hubUrl(p)}" target="_blank" rel="noopener">${esc(p.title || p.repo)}</a></div>
-   <div class="meta">${KIND_LABEL[p.kind]||p.kind}${p.title?` · ${esc(p.repo)}`:""}${p.kind!=="paper"&&p.kind!=="collection"?` · ${gb(p.size_bytes)}`:""}${p.license?` · ${esc(p.license)}`:""}${p.extra?.sdk?` · ${esc(p.extra.sdk)}`:""}${p.auto?" · auto-approved":""}${p.stash_path?" · "+esc(p.stash_path):""}</div>
+   <div class="meta">${KIND_LABEL[p.kind]||p.kind}${p.title?` · ${esc(p.repo)}`:""}${p.kind!=="paper"&&p.kind!=="collection"?` · ${gb(p.size_bytes)}`:""}${hubDate(p)}${p.license?` · ${esc(p.license)}`:""}${p.extra?.sdk?` · ${esc(p.extra.sdk)}`:""}${p.auto?" · auto-approved":""}${p.stash_path?" · "+esc(p.stash_path):""}</div>
    ${p.summary && p.kind!=="model"?`<div class="summ">${esc(p.summary.slice(0,260))}${p.summary.length>260?"…":""}</div>`:""}
    <div class="chips"><span class="chip st-${p.status}">${p.status}</span>${p.kind==="model"&&p.size_bytes&&window.MachineFit?(window.MachineFit(p.size_bytes,p.repo).filter(x=>x.fits).map(x=>`<span class="chip">fits ${x.label}</span>`).join("")||'<span class="chip flag">fits none of your Macs</span>'):""}${p.reasons.map(r=>`<span class="chip">${esc(r)}</span>`).join("")}${p.flags.map(f=>`<span class="chip flag">${esc(f)}</span>`).join("")}${p.gated&&!["false","False","null"].includes(String(p.gated))&&p.status!=="stashed"?(()=>{const lic=(a1act?.licenses||{})[p.repo];return lic?.access==="granted"?'<span class="chip st-approved">✓ license accepted</span>':`<a class="chip flag" href="${licUrl(p.repo,p.kind)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="${p.gated==="auto"?"Approved as soon as you accept":"The author reviews each request"}">Accept license first ↗</a>`})():""}</div>
    ${items}${p.matched_repos.length?`<div class="meta" style="margin-top:6px">For: ${p.matched_repos.map(esc).join(", ")}</div>`:""}</div>
@@ -1006,6 +1054,8 @@ function wireScout(first) {
   const rm = RM();
   $$(".tabs .tab").forEach(b => b.onclick = () => selectPicks(b.dataset.f, kindFilter, b));
   wireChips(); wireList();
+  // A pick added or approved from the search: the list and counts reload, and Bench's all-status list with them.
+  HubSearch.wire({ call, onChange: async () => { call("/api/picks").then(r => { if (Array.isArray(r)) picks = r; }).catch(() => {}); if (await fetchPicks()) { paintCounts(); paintList(false); } } });
   $("#scan").onclick = async e => { e.target.textContent = "Scanning…"; await call("/api/scan?trigger=page", { method: "POST" }); await load(); view = "scout"; render(); };
   $$(".bar i").forEach(i => rm ? i.style.width = (i.dataset.w*100)+"%" : gsap.to(i, { width: (i.dataset.w*100)+"%", duration: first ? 1 : .3, ease: "power3.out" }));
   $$("[data-n]").forEach(el => first ? tweenNum(el, +el.dataset.n, .9) : el.textContent = el.dataset.n);
