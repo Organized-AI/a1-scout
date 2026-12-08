@@ -87,3 +87,17 @@ test("p95 context and the KV cache must fit in what is left after the model", ()
   assert.equal(C.contextFits(10 * GiB, 16, 50000).fits, false);   // 50k tokens × 128 KB = 6.1 GiB, more than 2 GiB left
   assert.equal(C.p95([]), null);
 });
+
+test("context per turn: a session's input total is divided by its turns; sessions without turns are left out", () => {
+  const per = C.perTurnTokens([{ tokens_in: 2_000_000, turns: 100 }, { tokens_in: 30_000, turns: 3 }, { tokens_in: 5_000_000 }, { tokens_in: 9, turns: 0 }]);
+  assert.deepEqual(Array.from(per), [20_000, 10_000]);
+  assert.deepEqual(Array.from(C.perTurnTokens(null)), []);
+});
+
+test("the context a model is asked to hold is capped at its own window when that is known", () => {
+  assert.equal(C.contextTokensFor(238_000, 32_768), 32_768);
+  assert.equal(C.contextTokensFor(20_000, 262_144), 20_000);
+  assert.equal(C.contextTokensFor(20_000, undefined), 20_000);
+  assert.equal(C.contextTokensFor(20_000, 0), 20_000);
+  assert.equal(C.contextTokensFor(null, 32_768), null);
+});

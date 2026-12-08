@@ -138,3 +138,51 @@ test("a real run on a considered Mac records the estimate error", async () => {
   assert.equal(row.model, "Qwen-7B");
   assert.ok(Math.abs(row.error_pct - (-9.1)) < 0.2, `error ${row.error_pct}`);
 });
+
+// Production on 2026-12-08: sessions.tokens_in is a whole session's input (every turn re-sends the conversation), so
+// read raw its p95 was ~2M tokens (221 GB of KV cache) and every Mac, even an M4 Pro 48GB, came back "doesn't fit".
+async function withSessions(env, rows) {
+  env.DB._db.exec("CREATE TABLE IF NOT EXISTS sessions (actor TEXT, first_event TEXT, app TEXT, model TEXT, tokens_in INTEGER, turns INTEGER)");
+  const ins = env.DB._db.prepare("INSERT INTO sessions VALUES ('you', ?, 'claude-code', 'cloud', ?, ?)");
+  for (const [tokensIn, turns] of rows) ins.run(new Date().toISOString(), tokensIn, turns);
+}
+const pushCatalog = (env, window) => req(env, "/api/catalog", "POST",
+  { categories: [{ id: "models", items: [{ name: "Qwen-7B", path: "models/mlx/Qwen-7B", type: "llm", bytes: 4e9, meta: { context_tokens: window } }] }] });
+
+test("long coding sessions are sized per turn: an M4 Pro 48GB fits instead of needing hundreds of GB", async () => {
+  const env = await seeded();
+  await withSessions(env, Array.from({ length: 40 }, () => [2_000_000, 100]));   // 20k tokens per turn
+  const out = await consider(env, { machine: { chip: "M4", variant: "Pro", memory_gb: 48 } }).then(r => r.json());
+  assert.equal(out.context.p95_tokens, 20_000);
+  assert.match(out.context.basis, /per turn/);
+  const rag = out.suites.find(s => s.suite === "rag-notes");
+  assert.equal(rag.context.fits, true, JSON.stringify(rag.context));
+  assert.notEqual(out.fit, "doesnt_fit");
+});
+
+test("the per-turn context is capped at the model's window from the drive catalog", async () => {
+  const env = await seeded();
+  await withSessions(env, Array.from({ length: 40 }, () => [24_000_000, 100]));  // 240k per turn: more than 16 GB can hold
+  const small = { machine: { chip: "M4", memory_gb: 32 }, owned: ["m1", "m4"] };
+  const before = await consider(env, small).then(r => r.json());
+  assert.equal(before.suites.find(s => s.suite === "rag-notes").context.fits, false);
+  await pushCatalog(env, 32_768);
+  const after = await consider(env, small).then(r => r.json());
+  const rag = after.suites.find(s => s.suite === "rag-notes");
+  assert.equal(rag.context.tokens, 32_768);
+  assert.equal(rag.context.model_window, 32_768);
+  assert.equal(rag.context.fits, true, JSON.stringify(rag.context));
+});
+
+test("an answer cached before the per-turn fix (no context.basis) is recomputed, not served", async () => {
+  const env = await seeded();
+  const body = { machine: { chip: "M4", variant: "Max", memory_gb: 64 } };
+  const first = await consider(env, body).then(r => r.json());
+  const key = `consider:m4-max-64gb:${first.bank_hash}`;
+  const stale = { ...first, context: { p95_tokens: 2_000_000 }, fit: "doesnt_fit" };
+  await env.BENCH.put(key, JSON.stringify(stale), { expirationTtl: 86400 });
+  const again = await consider(env, body).then(r => r.json());
+  assert.equal(again.cached, false);
+  assert.match(again.context.basis, /per turn/);
+  assert.equal((await consider(env, body).then(r => r.json())).cached, true);
+});
