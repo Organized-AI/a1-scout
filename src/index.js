@@ -292,7 +292,7 @@ async function addCodePick(env, repo, { theme, note, source, status }) {
   const { score, reasons, flags } = scoreCandidate(c, 1);
   reasons.unshift(source || "added from chat");
   if (note) reasons.push(note);
-  await upsertPick(env, c, score, reasons, [], flags, now()).run();
+  await upsertPick(env, c, score, reasons, [], flags, now(), "new", true).run();
   if (status === "approved" && existing?.status !== "skipped")
     await env.DB.prepare("UPDATE picks SET status='approved', auto=1 WHERE id=? AND status IN ('new','approved')").bind(c.id).run();
   return { ok: true, id: c.id, score, flags, size_bytes: c.size_bytes, license: c.license };
@@ -485,14 +485,23 @@ async function collect(env, weights) {
 
 // Hub dates ride in extra (no schema change): created orders the "recent" sort, modified is shown on the row.
 const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.created } : {}), ...(c.lastModified ? { modified: c.lastModified } : {}) });
-function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new") {
+// A scan seeing a repo again must not undo a deliberate choice of files: when the stored pick has extra.include (one
+// GGUF out of a repo of quants, picked in Hub search or chat) and the new candidate has none, the include list, how it
+// was added and its partial size are kept; otherwise the agent would download the whole repo. An explicit add
+// (POST /api/picks/add, explicit = true) replaces them as before, so adding the whole repo on purpose still works.
+const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_extract(picks.extra, '$.include') IS NOT NULL)`;
+export function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new", explicit = false) {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary, extra=excluded.extra, sha=excluded.sha,
-      size_bytes=COALESCE(excluded.size_bytes, picks.size_bytes), score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
+      extra=CASE WHEN ${KEEP_INCLUDE} THEN json_patch(excluded.extra, json_object('include', json(json_extract(picks.extra, '$.include')),
+        'added', json_extract(picks.extra, '$.added'))) ELSE excluded.extra END,
+      sha=excluded.sha,
+      size_bytes=CASE WHEN ${KEEP_INCLUDE} THEN picks.size_bytes ELSE COALESCE(excluded.size_bytes, picks.size_bytes) END,
+      score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
       matched_repos=excluded.matched_repos, license=excluded.license, gated=excluded.gated, flags=excluded.flags, last_seen=excluded.last_seen`)
     .bind(c.id, c.kind, c.title ?? null, c.summary ?? null, JSON.stringify(withDates(c)), c.repo, c.sha ?? null, c.size_bytes ?? null,
-      score, c.theme, JSON.stringify(reasons), JSON.stringify(matched), c.license ?? null, c.gated ?? null, JSON.stringify(flags), status, ts, ts);
+      score, c.theme, JSON.stringify(reasons), JSON.stringify(matched), c.license ?? null, c.gated ?? null, JSON.stringify(flags), status, ts, ts, explicit ? 1 : 0);
 }
 
 async function scan(env, trigger) {
@@ -898,7 +907,7 @@ async function api(req, env, url, ctx) {
     if (wb) { score = Math.round(Math.min(100, score + wb.points) * 10) / 10; reasons.unshift(wb.reason); }
     reasons.unshift(source || "added from chat");
     if (note) reasons.push(note);
-    await upsertPick(env, c, score, reasons, [], flags, now()).run();
+    await upsertPick(env, c, score, reasons, [], flags, now(), "new", true).run();
     // The agent can approve a like-for-like newer release of something already on the A1.
     if (status === "approved" && existing?.status !== "skipped")
       await env.DB.prepare("UPDATE picks SET status='approved', auto=1 WHERE id=? AND status IN ('new','approved')").bind(c.id).run();
