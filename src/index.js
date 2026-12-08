@@ -489,7 +489,7 @@ const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.creat
 // GGUF out of a repo of quants, picked in Hub search or chat) and the new candidate has none, the include list, how it
 // was added and its partial size are kept; otherwise the agent would download the whole repo. An explicit add
 // (POST /api/picks/add, explicit = true) replaces them as before, so adding the whole repo on purpose still works.
-const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_extract(picks.extra, '$.include') IS NOT NULL)`;
+const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_type(picks.extra, '$.include') = 'array')`;
 export function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new", explicit = false) {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)

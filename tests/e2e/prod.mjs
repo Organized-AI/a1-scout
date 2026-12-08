@@ -3,7 +3,7 @@
 //   node tests/e2e/prod.mjs [--url https://a1-scout.jordan-691.workers.dev] [--write] [--snapshot out.json] [--compare before.json]
 //
 // Token: SCOUT_TOKEN from the environment, else the SCOUT_TOKEN line of ~/.nvme-stash/scout.env (the agent's own file).
-// It is read at run time and never printed. A bench:consider token is optional (A1_CONSIDER_TOKEN); without one the
+// It is read at run time and never printed, and it is sent only to --url (use http:// only for a local wrangler dev). A bench:consider token is optional (A1_CONSIDER_TOKEN); without one the
 // consider check only proves the route refuses unauthenticated requests.
 // Read-only by default. --write posts ONE Speed Lab row for machine "e2e-fixture" (uid e2e-fixture-<time>) and reads it
 // back; that row is left in place on purpose, labelled as a fixture. Nothing is ever deleted.

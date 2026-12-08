@@ -41,5 +41,6 @@
     "TYPEFORM_FORM_ID": "IrpS5S9p"
   },
   // Workers Logs and traces (tracing added with the one-trunk release; no request bodies or tokens are logged by src/).
-  "observability": { "enabled": true, "logs": { "enabled": true }, "traces": { "enabled": true } }
+  // Query strings are redacted: the waitlist hooks take WAITLIST_HOOK_SECRET as ?key=, which must not reach logs or spans.
+  "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true }, "traces": { "enabled": true } }
 }
