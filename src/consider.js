@@ -87,9 +87,23 @@ async function latestRuns(env, suites) {
 async function workSessions(env) {
   try {
     const since = new Date(Date.now() - SESSION_DAYS * DAY).toISOString();
-    const { results } = await env.DB.prepare("SELECT app, model, tokens_in FROM sessions WHERE actor = 'you' AND first_event >= ?").bind(since).all();
+    const { results } = await env.DB.prepare("SELECT app, model, tokens_in, turns FROM sessions WHERE actor = 'you' AND first_event >= ?").bind(since).all();
     return results || [];
   } catch { return []; }
+}
+
+// Each model's context window by name, from the drive catalog the agent pushes (meta.context_tokens, read from the
+// model's config). Missing catalog or field means no cap, not an error.
+async function modelWindows(env, kvGet) {
+  try {
+    const cat = await kvGet(env, "catalog");
+    const out = Object.create(null);
+    for (const c of cat?.categories || []) for (const it of c.items || []) {
+      const w = Number(it?.meta?.context_tokens);
+      if (it?.name && Number.isFinite(w) && w > 0) out[it.name] = Math.max(out[it.name] || 0, w);
+    }
+    return out;
+  } catch { return Object.create(null); }
 }
 
 // Ownership: the Macs with A1 Bench runs, or the Lab's default pair. Only Macs with a known bandwidth can be scaled to.
@@ -104,12 +118,13 @@ const genOf = id => Number((String(id).match(/^m(\d+)/) || [])[1]) || 0;
 const labelOf = id => (CORE.LAB_SPECS[id] ? `${CORE.LAB_SPECS[id].chip} ${CORE.LAB_SPECS[id].memory_gb}GB` : id);
 
 // Build the answer. Pure apart from the inputs: runs, best picks (bench_best), sessions and the request.
-export function considerResult({ spec, suites, owned }, { runs, best, sessions, bankHash, machineId }) {
+export function considerResult({ spec, suites, owned }, { runs, best, sessions, bankHash, machineId, windows = Object.create(null) }) {
   const cand = { id: machineId, memory_gb: spec.memory_gb, bw: CORE.bandwidthFor(spec) };
   const candLabel = `${CORE.chipName(spec.chip, spec.variant)} ${spec.memory_gb}GB`;
   const ownedIds = ownedMacs(runs, owned);
   const weights = CORE.weightsFor(suites, sessions);
-  const p95Tokens = CORE.p95(sessions.map(s => s.tokens_in).filter(v => Number.isFinite(v)));
+  // p95 of the context one request carries (per turn), not of whole-session totals; capped per model below.
+  const p95Tokens = CORE.p95(CORE.perTurnTokens(sessions));
   const runOf = (suite, mid, model) => runs.find(r => r.suite === suite && r.machine === mid && r.model === model) || null;
   const ownedGb = mid => (CORE.LAB_SPECS[mid] ? CORE.LAB_SPECS[mid].memory_gb : null);
 
@@ -124,7 +139,11 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
     // Memory need: the largest footprint measured for this model on any owned Mac, so a fit is never judged on the friendliest run.
     const peaks = ownedIds.map(mid => runOf(suite, mid, model)?.peak_rss).filter(Number.isFinite);
     const peak = peaks.length ? Math.max(...peaks) : null;
-    const ctx = peak != null ? CORE.contextFits(peak, spec.memory_gb, p95Tokens) : { fits: false };
+    // asr and the routers never hold a session context: memory for the model only (CONTEXT_FREE_SUITES).
+    const noContext = CORE.CONTEXT_FREE_SUITES.includes(suite);
+    const ctxTokens = noContext ? 0 : CORE.contextTokensFor(p95Tokens, windows[model]);
+    const ctx = peak == null ? { fits: false }
+      : { ...CORE.contextFits(peak, spec.memory_gb, ctxTokens), tokens: ctxTokens, model_window: windows[model] ?? null, ...(noContext ? { skipped: "no session context for this suite" } : {}) };
     const candFits = peak != null && CORE.fitsBytes(peak, spec.memory_gb) && ctx.fits;
     // Speed: the same model's measured tok/s on the benched Mac nearest in generation, scaled by bandwidth.
     const base = runs.filter(r => r.suite === suite && r.model === model && r.tok_s && CORE.bandwidthForMachine(r.machine).gbs)
@@ -180,7 +199,8 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
       ? "Each speed is a measured tok/s for the same model on the nearest benched Mac, scaled by Apple's memory-bandwidth ratio. Nothing has run on this Mac."
       : `No Apple bandwidth for this Mac (${cand.bw.why}): fit and memory only, no speed estimate.`,
     owned: ownedIds,
-    context: { p95_tokens: p95Tokens, kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
+    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per prompt (a session's input over its prompts) in the last 90 days of your sessions, capped at each model's context window (most chat suites are judged at the full window); asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
+      kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
     bank_hash: bankHash,
   };
 }
@@ -206,11 +226,13 @@ export async function considerApi(req, env, { json, kvGet }) {
   const key = `consider:${machineId}:${bankHash}`;
   if (defaults && env.BENCH) {
     const hit = await env.BENCH.get(key, "json");
-    if (hit) return json({ ...hit, cached: true });
+    // Answers cached before the per-turn context fix carry no context.basis; they are recomputed, not served.
+    if (hit?.context?.basis) return json({ ...hit, cached: true });
   }
   const best = (await kvGet(env, "bench_best")) || {};
   const sessions = await workSessions(env);
-  const result = considerResult(parsed, { runs, best, sessions, bankHash, machineId });
+  const windows = await modelWindows(env, kvGet);
+  const result = considerResult(parsed, { runs, best, sessions, bankHash, machineId, windows });
   const created = new Date().toISOString();
   const row = await env.DB.prepare("INSERT INTO bench_considers (machine_id, bank_hash, request, result, created) VALUES (?,?,?,?,?) RETURNING id")
     .bind(machineId, bankHash, JSON.stringify(parsed.spec), JSON.stringify(result), created).first();

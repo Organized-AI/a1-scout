@@ -157,6 +157,22 @@
     if (!xs.length) return null;
     return xs[Math.min(xs.length - 1, Math.ceil(0.95 * xs.length) - 1)];
   }
+  // What one request carries: a session's input tokens over its turns. sessions.tokens_in is the whole session's sum
+  // (every turn re-sends the conversation), so read raw it says millions of tokens and no Mac ever fits. Sessions
+  // without a turn count are left out rather than read as one giant turn.
+  function perTurnTokens(sessions) {
+    return (sessions || []).filter(s => Number.isFinite(s?.tokens_in) && Number(s?.turns) >= 1).map(s => s.tokens_in / Number(s.turns));
+  }
+  // The context a model can actually be asked to hold: the p95 per-turn context, capped at the model's own window
+  // (max_position_embeddings from its config, as the agent's drive catalog records it) when that is known.
+  // Suites whose model never holds a coding-session context: speech (asr transcribes audio; whisper's text context is a
+  // few hundred tokens) and the short-prompt routers/classifiers. They are judged on model memory only.
+  const CONTEXT_FREE_SUITES = Object.freeze(["asr", "gtm-gate", "skill-select", "stape-select"]);
+  function contextTokensFor(p95Tokens, modelWindow) {
+    if (p95Tokens == null) return null;
+    const w = Number(modelWindow);
+    return Number.isFinite(w) && w > 0 ? Math.min(p95Tokens, w) : p95Tokens;
+  }
   function contextFits(modelPeakBytes, memGb, p95Tokens) {
     const left = budgetBytes(memGb) - (Number(modelPeakBytes) || 0);
     const need = (Number(p95Tokens) || 0) * KV_BYTES_PER_TOKEN;
@@ -166,6 +182,6 @@
   root.ConsiderCore = Object.freeze({
     chipName, bandwidthFor, machineId, bandwidthForMachine, LAB_SPECS,
     USABLE, budgetBytes, fitsBytes, scaleTokS, UP, DOWN, kindOfRatio,
-    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits,
+    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits, perTurnTokens, contextTokensFor, CONTEXT_FREE_SUITES,
   });
 })(typeof window !== "undefined" ? window : globalThis);
