@@ -1646,23 +1646,36 @@ def wait_for_drive(timeout=20, poll=30):
 
 
 def run_mounted(trigger):
+    from workflow_tracing import Trace
+    t = Trace("a1-scout.scout", "a1-scout", Path(__file__).resolve().parents[1])
+    try:
+        with t.span("a1-scout.scout"):
+            return _run_mounted_traced(trigger, t)
+    finally:
+        t.export()
+
+
+def _run_mounted_traced(trigger, trace):
     log(f"A1 present ({trigger}); stash at {STASH}")
     ACT.clear()
     activity(force=True, state="running", trigger=trigger, started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
              phase="Reading the drive", current=None, queue=[], done=[], waiting=[], summary=None, blocked=None)
-    wait_for_drive()
+    with trace.span("drive.detect"):
+        wait_for_drive()
     catalog = build_catalog()
     push_catalog(catalog)
     push_profile(catalog)
     activity(force=True, phase="Checking stashed items for updates", needs_license=sorted(needs_license()))
     report, spent = run_updates(catalog)
     activity(force=True, phase="Scanning Hugging Face for new picks", current=None, check=None)
-    scan = api(f"/api/scan?if_stale=1&min_hours={ENV['SCAN_MIN_HOURS']}&trigger={trigger}", "POST")
+    with trace.span("hf.search"):
+        scan = api(f"/api/scan?if_stale=1&min_hours={ENV['SCAN_MIN_HOURS']}&trigger={trigger}", "POST")
     if "skipped" in scan:
         log(f"scan skipped: {scan['skipped']}")
     else:
         log(f"scan: {scan.get('candidates')} candidates, {scan.get('new_picks')} new, {scan.get('auto_approved')} auto-approved, errors={len(scan.get('errors', []))}")
-    done, waiting = fetch_approved(spent)
+    with trace.span("stash.download"):
+        done, waiting = fetch_approved(spent)
     if done or report["updated"]:
         catalog = build_catalog()
         push_catalog(catalog)

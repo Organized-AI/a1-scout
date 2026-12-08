@@ -25,5 +25,5 @@
     "AUTO_APPROVE_PER_WEEK": "3",
     "MAX_PICK_GB": "40"
   },
-  "observability": { "enabled": true }
+  "observability": { "enabled": true, "traces": { "enabled": true } }
 }

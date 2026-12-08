@@ -1,3 +1,4 @@
+import { workflow } from "./workflow-tracing.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
 // actually building, stores picks in D1, serves them to the Mac agent that fills the
@@ -473,13 +474,17 @@ function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new") 
 }
 
 async function scan(env, trigger) {
+  return workflow("a1-scout.scout", "a1-scout", env, "", async trace => scanTraced(env, trigger, trace));
+}
+async function scanTraced(env, trigger, trace) {
   const started = now();
   const profile = await kvGet(env, "profile");
   const inv = profile?.inventory || [];
   const invBase = new Set(inv.map(baseName));
   const invExact = new Set(inv.map(s => s.toLowerCase()));
   const { w, hits } = themeWeights(profile);
-  const { candidates, errors } = await collect(env, w);
+  const { candidates, errors } = await trace.span("hf.search", () => collect(env, w));
+  return trace.span("picks.rank", async () => {
   const maxBytes = Number(env.MAX_PICK_GB || 40) * 1e9;
 
   const QUOTA = { model: 6, dataset: 5, space: 3, paper: 3, collection: 2 };
@@ -546,6 +551,7 @@ async function scan(env, trigger) {
   await env.DB.prepare("INSERT INTO runs (started,trigger,candidates,new_picks,auto_approved,note) VALUES (?,?,?,?,?,?)")
     .bind(started, trigger, candidates.length, fresh, auto, note).run();
   return { started, trigger, candidates: candidates.length, kept, new_picks: fresh, auto_approved: auto, errors };
+  });
 }
 
 // Approving a collection queues each of its items as its own pick, sized and scored, for review.
@@ -641,6 +647,29 @@ async function rebuildElo(env, suite) {
 }
 
 async function benchApi(req, env, url, p) {
+  return workflow("a1-scout.bench", "a1-scout", env, req.headers.get("traceparent"), async trace => {
+    if (p !== "/api/bench/consider" || req.method !== "POST") return trace.span("validate payload", () => benchApiImpl(req, env, url, p));
+    const body = await trace.span("validate payload", async () => {
+      const b = await req.json();
+      if (!b.machine || !/^M\d{1,2}( (Pro|Max|Ultra))?$/.test(b.machine.chip || "") || !Number.isInteger(b.machine.memory_gb) || b.machine.memory_gb < 8 || b.machine.memory_gb > 1024) throw new Error("invalid machine payload");
+      return b;
+    });
+    const simulations = await trace.span("simulate workflows", async () => {
+      // Require explicit saved workloads. Catalog membership alone is not a user's workflow.
+      const workloads = (await kvGet(env, "bench_workflows")) || [];
+      return workloads.filter(w => Number.isFinite(w.model_bytes) && w.model_bytes > 0).map(w => ({
+        fits: w.model_bytes * 1.2 <= body.machine.memory_gb * 2**30 * 0.75,
+        ownedFits: w.model_bytes * 1.2 <= 16 * 2**30 * 0.75,
+      }));
+    });
+    return trace.span("verdict", () => {
+      if (!simulations.length) return json({ fit: "unknown", reason: "No saved bench_workflows with model_bytes; no workflow verdict inferred" });
+      const fit = simulations.some(w => !w.fits) ? "doesnt_fit" : simulations.some(w => !w.ownedFits) ? "fits" : "no_gain";
+      return json({ fit, basis: "memory-only", reason: "1.2x model bytes within 75% of RAM; no speed or context claim", workflows: simulations.length });
+    });
+  });
+}
+async function benchApiImpl(req, env, url, p) {
   await benchTables(env);
   if (p === "/api/bench/runs" && req.method === "POST") {
     const raw = await req.text();
