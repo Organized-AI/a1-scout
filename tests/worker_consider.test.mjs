@@ -199,3 +199,16 @@ test("a router suite is judged on model memory only, whatever the session contex
   const rag = out.suites.find(s => s.suite === "rag-notes");
   assert.ok(rag.context.tokens > 0);                                               // chat/agent suites still checked
 });
+
+test("an answer cached under older rules is recomputed; a current one is served", async () => {
+  const env = await seeded();
+  const body = { machine: { chip: "M4", variant: "Max", memory_gb: 64 } };
+  const first = await consider(env, body).then(r => r.json());
+  assert.ok(first.rules >= 3);
+  const key = `consider:m4-max-64gb:${first.bank_hash}`;
+  await env.BENCH.put(key, JSON.stringify({ ...first, rules: 2, headline: "stale" }), { expirationTtl: 86400 });
+  const again = await consider(env, body).then(r => r.json());
+  assert.equal(again.cached, false);
+  assert.notEqual(again.headline, "stale");
+  assert.equal((await consider(env, body).then(r => r.json())).cached, true);
+});

@@ -13,6 +13,9 @@ import { speedConsiderApi } from "./speed-consider.js";
 
 const CORE = globalThis.ConsiderCore;
 const SCOPE = "bench:consider";
+// Bumped whenever the answer's rules change, so a cached answer from older rules is recomputed instead of served.
+// 2: context per prompt, capped at the model window (#29); 3: a workflow with no speed figure is unknown, not slower.
+const RULES = 3;
 const CACHE_TTL = 86400;                // 24 h, per machine and bank
 const SESSION_DAYS = 90;
 const DAY = 86400000;
@@ -202,6 +205,7 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
     context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per prompt (a session's input over its prompts) in the last 90 days of your sessions, capped at each model's context window (most chat suites are judged at the full window); asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
       kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
     bank_hash: bankHash,
+    rules: RULES,
   };
 }
 
@@ -226,8 +230,8 @@ export async function considerApi(req, env, { json, kvGet }) {
   const key = `consider:${machineId}:${bankHash}`;
   if (defaults && env.BENCH) {
     const hit = await env.BENCH.get(key, "json");
-    // Answers cached before the per-turn context fix carry no context.basis; they are recomputed, not served.
-    if (hit?.context?.basis) return json({ ...hit, cached: true });
+    // Answers cached under older rules (no rules field, or a lower number) are recomputed, not served.
+    if (hit?.rules >= RULES && hit.context?.basis) return json({ ...hit, cached: true });
   }
   const best = (await kvGet(env, "bench_best")) || {};
   const sessions = await workSessions(env);

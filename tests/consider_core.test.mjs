@@ -105,3 +105,12 @@ test("the context a model is asked to hold is capped at its own window when that
 test("speech and router suites carry no session context", () => {
   assert.deepEqual(Array.from(C.CONTEXT_FREE_SUITES), ["asr", "gtm-gate", "skill-select", "stape-select"]);
 });
+
+test("a workflow with no speed figure is unknown, not slower", () => {
+  const v = C.verdictOf({ candFits: true, ownedFits: true, ownedLabel: "M4 16GB", ratio: null });
+  assert.equal(v.kind, "unknown");
+  assert.equal(C.verdictOf({ candFits: true, ownedFits: true, ownedLabel: "M4 16GB", ratio: undefined }).kind, "unknown");
+  assert.equal(C.verdictOf({ candFits: true, ownedFits: true, ownedLabel: "M4 16GB", ratio: 0.5 }).kind, "slower");
+  const s = C.summaryOf([{ kind: "faster", x: 2 }, { kind: "unknown" }, { kind: "same", x: 1 }]);
+  assert.equal(s.worse, 0);
+});
