@@ -1,3 +1,9 @@
+import { waitlistApi, waitlistList, waitlistOwner } from "./waitlist.js";
+import { considerApi, recordConsiderCheck } from "./consider.js";
+import { speedApi } from "./speed.js";
+import { recordSpeedCheck } from "./speed-checks.js";
+import { sessionsApi, sessionOrders, sessionAlerts, workIndex, workBoost } from "./sessions.js";
+import { hubSearch, hubFiles, fillDates, RECENT_ORDER } from "./hub.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
 // actually building, stores picks in D1, serves them to the Mac agent that fills the
@@ -88,6 +94,11 @@ const COLLECTION_QUERIES = ["mlx", "apple silicon", "function calling", "embeddi
 const DTYPE_BYTES = { F64: 8, I64: 8, U64: 8, F32: 4, I32: 4, U32: 4, BF16: 2, F16: 2, I16: 2, U16: 2, I8: 1, U8: 1, F8_E4M3: 1, F8_E5M2: 1, BOOL: 1 };
 const NC_LICENSE = /(nc|non-?commercial|research|llama.*community|gemma|agpl|gpl|^other$|unknown)/i;
 const SKIP_NAME = /(uncensored|abliterat|nsfw|erotic|jailbreak)/i;
+const PICK_KINDS = ["model", "dataset", "space", "paper", "collection", "code"];
+// ?sort=type groups picks in this order (what the A1 runs first, papers last), best score first in each type.
+const KIND_ORDER = ["model", "dataset", "space", "code", "collection", "paper"];
+const KIND_RANK = `CASE kind ${KIND_ORDER.map((k, i) => `WHEN '${k}' THEN ${i}`).join(" ")} ELSE ${KIND_ORDER.length} END`;
+const PICKS_MAX_LIMIT = 1000;
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data, null, 2), { status, headers: { "content-type": "application/json" } });
@@ -148,7 +159,11 @@ function withPrivate(r) {
   for (const [k, v] of Object.entries(PRIVATE_HEADERS)) h.set(k, v);
   return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
 }
-const LOGIN_HTML = (msg = "") => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+// RAM Scout's "Test in A1 Scout" link carries Macs after the # (ram-scout-macs.js). The fragment survives the redirect
+// to /login but not the form post, so the page copies it into a field and a good sign-in returns to Bench with it.
+// Only this exact shape is accepted, and only ever as a same-site path.
+const RAM_SCOUT_HASH = /^#ram-scout-macs=[A-Za-z0-9_-]{1,200000}$/;
+const LOGIN_HTML = (msg = "", next = "") => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>A1 Scout</title><style>
 :root{--bg:#f4f3ef;--fg:#1d2021;--muted:#666d70;--line:#d6d4cd;--accent:#1f1f1f;--bad:#a8362c;color-scheme:light}
 @media (prefers-color-scheme:dark){:root{--bg:#131516;--fg:#e7e8e6;--muted:#9da4a7;--line:#2f3437;--accent:#e7e8e6;--bad:#f08b80;color-scheme:dark}}
@@ -160,18 +175,22 @@ code{font-size:.85em}.bad{color:var(--bad);min-height:1.2em}</style></head><body
 <form method="post" action="/login"><h1>A1 Scout</h1><p>Private. Sign in with the scout token from <code>~/.nvme-stash/scout.env</code>.</p>
 <label for="token" style="position:absolute;left:-9999px">Scout token</label>
 <input id="token" name="token" type="password" autocomplete="current-password" placeholder="SCOUT_TOKEN" required autofocus>
-<button type="submit">Sign in</button><div class="bad">${msg}</div></form></body></html>`;
-const loginPage = (msg, status = 401) => withPrivate(new Response(LOGIN_HTML(msg), { status, headers: { "content-type": "text/html; charset=utf-8" } }));
+<input type="hidden" name="next" value="${RAM_SCOUT_HASH.test(next) ? next : ""}"><p id="rs" ${RAM_SCOUT_HASH.test(next) ? "" : "hidden"}>Signing in opens Bench with the Macs from RAM Scout.</p>
+<button type="submit">Sign in</button><div class="bad">${msg}</div></form>
+<script>(function(){var h=location.hash,f=document.querySelector('input[name=next]');if(f&&/^#ram-scout-macs=[A-Za-z0-9_-]+$/.test(h)){f.value=h;document.getElementById('rs').hidden=false;}})();</script></body></html>`;
+const loginPage = (msg, status = 401, next = "") => withPrivate(new Response(LOGIN_HTML(msg, next), { status, headers: { "content-type": "text/html; charset=utf-8" } }));
 
 async function login(req, env) {
   if (req.method === "GET") return loginPage("", 200);
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
   const form = await req.formData().catch(() => null);
   const t = String(form?.get("token") || "").trim();
-  if (!env.SCOUT_TOKEN || t !== env.SCOUT_TOKEN) return loginPage("That token didn't work.");
+  const next = String(form?.get("next") || "");
+  if (!env.SCOUT_TOKEN || t !== env.SCOUT_TOKEN) return loginPage("That token didn't work.", 401, next);
   const secure = new URL(req.url).protocol === "https:" ? "; Secure" : "";
   return withPrivate(new Response(null, { status: 303, headers: {
-    location: "/", "set-cookie": `${SESSION}=${await sessionValue(env)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${secure}` } }));
+    location: RAM_SCOUT_HASH.test(next) ? "/?view=bench" + next : "/",
+    "set-cookie": `${SESSION}=${await sessionValue(env)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${secure}` } }));
 }
 function logout() {
   return withPrivate(new Response(null, { status: 303, headers: { location: "/login", "set-cookie": `${SESSION}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` } }));
@@ -265,7 +284,7 @@ async function addCodePick(env, repo, { theme, note, source, status }) {
   const c = {
     id, kind: "code", repo: info.full_name || repo, sha: head?.sha || null, title: info.description || null, summary: note || null,
     extra: { added: "chat", source: "github", branch: info.default_branch, language: info.language || null },
-    size_bytes: info.size ? info.size * 1024 : null, likes: info.stargazers_count, trending: 0, lastModified: info.pushed_at,
+    size_bytes: info.size ? info.size * 1024 : null, likes: info.stargazers_count, trending: 0, lastModified: info.pushed_at, created: info.created_at,
     gated: "false", license: info.license?.spdx_id && info.license.spdx_id !== "NOASSERTION" ? info.license.spdx_id : null, mlx: false,
     theme: THEMES.some(t => t.id === theme) ? theme : "agents",
   };
@@ -273,7 +292,7 @@ async function addCodePick(env, repo, { theme, note, source, status }) {
   const { score, reasons, flags } = scoreCandidate(c, 1);
   reasons.unshift(source || "added from chat");
   if (note) reasons.push(note);
-  await upsertPick(env, c, score, reasons, [], flags, now()).run();
+  await upsertPick(env, c, score, reasons, [], flags, now(), "new", true).run();
   if (status === "approved" && existing?.status !== "skipped")
     await env.DB.prepare("UPDATE picks SET status='approved', auto=1 WHERE id=? AND status IN ('new','approved')").bind(c.id).run();
   return { ok: true, id: c.id, score, flags, size_bytes: c.size_bytes, license: c.license };
@@ -298,6 +317,7 @@ async function treeSize(env, kind, repo, sha, include = []) {
   return total;
 }
 const qs = (base, expand) => { const p = new URLSearchParams(base); expand.forEach(e => p.append("expand[]", e)); return p; };
+const HUB_DEPS = { hf, qs };
 
 function modelBytes(m) {
   const p = m.safetensors?.parameters;
@@ -345,6 +365,7 @@ function scoreCandidate(c, weight) {
 // Added on request; each carries the theme its uploads belong to. KV `watch_authors` (same shape) adds more without a deploy.
 export const WATCHED_AUTHORS = [
   { author: "chaoliangUNSW", theme: "decisions", note: "Jev-style decision models (MLX, GGUF), decision datasets and demos" },
+  { author: "prism-ml", theme: "agents", note: "Ternary Bonsai: 2-bit tool-calling models for on-device use (GGUF, MLX)" },
 ];
 
 async function collect(env, weights) {
@@ -362,33 +383,33 @@ async function collect(env, weights) {
     for (const q of t.models) {
       const author = q.author === undefined ? "mlx-community" : q.author;
       const params = qs({ search: q.search, sort: "trendingScore", limit: "12", ...(author ? { author } : {}) },
-        ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "library_name", "tags"]);
+        ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "createdAt", "library_name", "tags"]);
       run(hf(`/models?${params}`, env), list => list.forEach(m => add({
         id: `model:${m.id}`, kind: "model", repo: m.id, sha: m.sha, title: null,
         summary: m.pipeline_tag || null, extra: { pipeline: m.pipeline_tag, library: m.library_name },
-        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified,
+        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified, created: m.createdAt,
         gated: String(m.gated), license: m.cardData?.license || null,
         mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") || m.id.startsWith("mlx-community/"),
       }, t.id)));
     }
     for (const search of t.datasets) {
-      const params = qs({ search, sort: "trendingScore", limit: "10" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "description", "tags"]);
+      const params = qs({ search, sort: "trendingScore", limit: "10" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "createdAt", "description", "tags"]);
       run(hf(`/datasets?${params}`, env), list => list.filter(d => {
         const langs = (d.tags || []).filter(t => t.startsWith("language:"));
         return !langs.length || langs.includes("language:en");
       }).forEach(d => add({
         id: `dataset:${d.id}`, kind: "dataset", repo: d.id, sha: d.sha, title: null,
         summary: (d.description || "").replace(/\s+/g, " ").trim().slice(0, 280) || null, extra: {},
-        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified,
+        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified, created: d.createdAt,
         gated: String(d.gated), license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null,
       }, t.id)));
     }
     for (const search of t.spaces) {
-      const params = qs({ search, sort: "trendingScore", limit: "8" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "cardData"]);
+      const params = qs({ search, sort: "trendingScore", limit: "8" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "createdAt", "cardData"]);
       run(hf(`/spaces?${params}`, env), list => list.forEach(s => add({
         id: `space:${s.id}`, kind: "space", repo: s.id, sha: s.sha, title: s.cardData?.title || null,
         summary: s.cardData?.short_description || null, extra: { sdk: s.sdk, emoji: s.cardData?.emoji },
-        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified,
+        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified, created: s.createdAt,
         gated: "false", license: s.cardData?.license || null,
       }, t.id)));
     }
@@ -401,26 +422,26 @@ async function collect(env, weights) {
   for (const w of watched) {
     const theme = THEMES.some(t => t.id === w.theme) ? w.theme : "agents";
     const tag = { watched: w.author };
-    run(hf(`/models?${qs({ author: w.author, sort: "lastModified", limit: "50" }, ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "library_name", "tags"])}`, env),
+    run(hf(`/models?${qs({ author: w.author, sort: "lastModified", limit: "50" }, ["safetensors", "likes", "sha", "gated", "pipeline_tag", "cardData", "trendingScore", "lastModified", "createdAt", "library_name", "tags"])}`, env),
       list => list.forEach(m => add({
         id: `model:${m.id}`, kind: "model", repo: m.id, sha: m.sha, title: null,
         summary: m.pipeline_tag || null, extra: { pipeline: m.pipeline_tag, library: m.library_name, ...tag },
-        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified,
+        size_bytes: modelBytes(m), likes: m.likes, trending: m.trendingScore, lastModified: m.lastModified, created: m.createdAt,
         gated: String(m.gated), license: m.cardData?.license || null,
         mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") || /mlx/i.test(m.id),
       }, theme)));
-    run(hf(`/datasets?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "description"])}`, env),
+    run(hf(`/datasets?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["mainSize", "likes", "sha", "gated", "cardData", "trendingScore", "lastModified", "createdAt", "description"])}`, env),
       list => list.forEach(d => add({
         id: `dataset:${d.id}`, kind: "dataset", repo: d.id, sha: d.sha, title: null,
         summary: (d.description || "").replace(/\s+/g, " ").trim().slice(0, 280) || null, extra: { ...tag },
-        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified,
+        size_bytes: d.mainSize ?? null, likes: d.likes, trending: d.trendingScore, lastModified: d.lastModified, created: d.createdAt,
         gated: String(d.gated), license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null,
       }, theme)));
-    run(hf(`/spaces?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "cardData"])}`, env),
+    run(hf(`/spaces?${qs({ author: w.author, sort: "lastModified", limit: "30" }, ["sdk", "likes", "sha", "trendingScore", "lastModified", "createdAt", "cardData"])}`, env),
       list => list.forEach(s => add({
         id: `space:${s.id}`, kind: "space", repo: s.id, sha: s.sha, title: s.cardData?.title || null,
         summary: s.cardData?.short_description || null, extra: { sdk: s.sdk, emoji: s.cardData?.emoji, ...tag },
-        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified,
+        sdk: s.sdk, size_bytes: null, likes: s.likes, trending: s.trendingScore, lastModified: s.lastModified, created: s.createdAt,
         gated: "false", license: s.cardData?.license || null,
       }, theme)));
   }
@@ -438,7 +459,7 @@ async function collect(env, weights) {
     add({
       id: `paper:${p.id}`, kind: "paper", repo: p.id, sha: null, title: p.title,
       summary: (p.summary || "").replace(/\s+/g, " ").trim().slice(0, 400), extra: { github: p.githubRepo || null },
-      size_bytes: null, likes: p.upvotes || 0, trending: 0, lastModified: p.publishedAt, gated: "false", license: null,
+      size_bytes: null, likes: p.upvotes || 0, trending: 0, lastModified: p.publishedAt, created: p.publishedAt, gated: "false", license: null,
       kwHits: best.n, kwWords: best.words,
     }, best.t);
   }));
@@ -462,14 +483,25 @@ async function collect(env, weights) {
   return { candidates: [...out.values()], errors: results.filter(r => r && r.error).map(r => r.error) };
 }
 
-function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new") {
+// Hub dates ride in extra (no schema change): created orders the "recent" sort, modified is shown on the row.
+const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.created } : {}), ...(c.lastModified ? { modified: c.lastModified } : {}) });
+// A scan seeing a repo again must not undo a deliberate choice of files: when the stored pick has extra.include (one
+// GGUF out of a repo of quants, picked in Hub search or chat) and the new candidate has none, the include list, how it
+// was added and its partial size are kept; otherwise the agent would download the whole repo. An explicit add
+// (POST /api/picks/add, explicit = true) replaces them as before, so adding the whole repo on purpose still works.
+const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_type(picks.extra, '$.include') = 'array')`;
+export function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new", explicit = false) {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary, extra=excluded.extra, sha=excluded.sha,
-      size_bytes=COALESCE(excluded.size_bytes, picks.size_bytes), score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
+      extra=CASE WHEN ${KEEP_INCLUDE} THEN json_patch(excluded.extra, json_object('include', json(json_extract(picks.extra, '$.include')),
+        'added', json_extract(picks.extra, '$.added'))) ELSE excluded.extra END,
+      sha=excluded.sha,
+      size_bytes=CASE WHEN ${KEEP_INCLUDE} THEN picks.size_bytes ELSE COALESCE(excluded.size_bytes, picks.size_bytes) END,
+      score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
       matched_repos=excluded.matched_repos, license=excluded.license, gated=excluded.gated, flags=excluded.flags, last_seen=excluded.last_seen`)
-    .bind(c.id, c.kind, c.title ?? null, c.summary ?? null, JSON.stringify(c.extra || {}), c.repo, c.sha ?? null, c.size_bytes ?? null,
-      score, c.theme, JSON.stringify(reasons), JSON.stringify(matched), c.license ?? null, c.gated ?? null, JSON.stringify(flags), status, ts, ts);
+    .bind(c.id, c.kind, c.title ?? null, c.summary ?? null, JSON.stringify(withDates(c)), c.repo, c.sha ?? null, c.size_bytes ?? null,
+      score, c.theme, JSON.stringify(reasons), JSON.stringify(matched), c.license ?? null, c.gated ?? null, JSON.stringify(flags), status, ts, ts, explicit ? 1 : 0);
 }
 
 async function scan(env, trigger) {
@@ -479,7 +511,7 @@ async function scan(env, trigger) {
   const invBase = new Set(inv.map(baseName));
   const invExact = new Set(inv.map(s => s.toLowerCase()));
   const { w, hits } = themeWeights(profile);
-  const { candidates, errors } = await collect(env, w);
+  const [{ candidates, errors }, work] = await Promise.all([collect(env, w), workIndex(env)]);
   const maxBytes = Number(env.MAX_PICK_GB || 40) * 1e9;
 
   const QUOTA = { model: 6, dataset: 5, space: 3, paper: 3, collection: 2 };
@@ -489,7 +521,10 @@ async function scan(env, trigger) {
     if (invExact.has(c.repo.toLowerCase()) || invBase.has(baseName(c.repo))) continue;
     if (c.size_bytes && c.size_bytes > maxBytes) continue;
     if (c.kind === "dataset" && c.size_bytes !== null && c.size_bytes < 50_000) continue; // empty stubs
-    const { score, reasons, flags } = scoreCandidate(c, w[c.theme] ?? 0);
+    let { score, reasons, flags } = scoreCandidate(c, w[c.theme] ?? 0);
+    // Ranked against your coding sessions: what you actually install, import and pull.
+    const wb = workBoost(c, work);
+    if (wb) { score = Math.round(Math.min(100, score + wb.points) * 10) / 10; reasons.unshift(wb.reason); }
     if (score < 35 && !c.extra?.watched) continue;  // a watched author's uploads always count
     scored.push({ c, score, reasons, flags });
   }
@@ -557,21 +592,21 @@ async function expandCollection(env, pick) {
     let c = { id: `${it.type}:${it.id}`, kind: it.type, repo: it.id, theme: pick.theme, extra: { from_collection: pick.repo }, gated: "false" };
     try {
       if (it.type === "model") {
-        const m = await hf(`/models/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "library_name", "tags", "pipeline_tag"])}`, env);
+        const m = await hf(`/models/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "library_name", "tags", "pipeline_tag"])}`, env);
         Object.assign(c, { sha: m.sha, size_bytes: m.usedStorage || null, gated: String(m.gated), license: m.cardData?.license || null,
-          likes: m.likes, lastModified: m.lastModified, summary: m.pipeline_tag || null,
+          likes: m.likes, lastModified: m.lastModified, created: m.createdAt, summary: m.pipeline_tag || null,
           mlx: m.library_name === "mlx" || (m.tags || []).includes("mlx") });
       } else if (it.type === "dataset") {
-        const d = await hf(`/datasets/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified"])}`, env);
-        Object.assign(c, { sha: d.sha, size_bytes: d.usedStorage || null, gated: String(d.gated), likes: d.likes, lastModified: d.lastModified,
+        const d = await hf(`/datasets/${it.id}?${qs({}, ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt"])}`, env);
+        Object.assign(c, { sha: d.sha, size_bytes: d.usedStorage || null, gated: String(d.gated), likes: d.likes, lastModified: d.lastModified, created: d.createdAt,
           license: d.cardData?.license ? [].concat(d.cardData.license).join(",") : null });
       } else if (it.type === "space") {
         const s = await hf(`/spaces/${it.id}`, env);
-        Object.assign(c, { sha: s.sha, title: s.cardData?.title, summary: s.cardData?.short_description, likes: s.likes, lastModified: s.lastModified,
+        Object.assign(c, { sha: s.sha, title: s.cardData?.title, summary: s.cardData?.short_description, likes: s.likes, lastModified: s.lastModified, created: s.createdAt,
           license: s.cardData?.license || null, sdk: s.sdk, extra: { ...c.extra, sdk: s.sdk } });
       } else if (it.type === "paper") {
         const p = await hf(`/papers/${it.id}`, env);
-        Object.assign(c, { title: p.title, summary: (p.summary || "").slice(0, 400), likes: p.upvotes || 0, lastModified: p.publishedAt });
+        Object.assign(c, { title: p.title, summary: (p.summary || "").slice(0, 400), likes: p.upvotes || 0, lastModified: p.publishedAt, created: p.publishedAt });
       }
     } catch { /* keep the bare item; the Mac agent resolves size at download time */ }
     const { score, reasons, flags } = scoreCandidate(c, 0.6);
@@ -662,6 +697,7 @@ async function benchApi(req, env, url, p) {
       passed, total, score, error, results, started, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`)
       .bind(uid, b.suite, machine, model, str(b.model_path, 300), str(b.runtime, 40), str(b.bank, 40), num(b.ttft_ms), num(b.tok_s),
         num(b.peak_rss), num(b.load_s), passed, total, score, str(b.error, 500), JSON.stringify(results), str(b.started, 40), now()).first();
+    await recordConsiderCheck(env, { machine, model, suite: b.suite, tok_s: num(b.tok_s) });
     return json({ ok: true, id: row.id });
   }
   // The agent's recommendation after it searched every model that fits a Mac: best[suite][machine].
@@ -755,11 +791,20 @@ async function benchApi(req, env, url, p) {
   return json({ error: "not found" }, 404);
 }
 
-async function api(req, env, url) {
+async function api(req, env, url, ctx) {
   const p = url.pathname;
   if (p === "/api/health") return json({ ok: true });
+  // Considering a Mac: its own Bearer token (bench:consider), checked inside; it cannot reach any other route.
+  if (p === "/api/bench/consider") return considerApi(req, env, { json, kvGet });
+  const pub = await waitlistApi(req, env, url, ctx); // public: docs waitlist + survey
+  if (pub) return pub;
   if (!(await signedIn(req, env))) return json({ error: "unauthorized" }, 401);
+  if (p === "/api/waitlist" && req.method === "GET") return waitlistList(env);
+  if (p.startsWith("/api/waitlist/")) { const o = await waitlistOwner(req, env, url, ctx); if (o) return o; }
+  if (p === "/api/bench/speed") return speedApi(req, env, url, { json, recordSpeedCheck });
   if (p.startsWith("/api/bench/")) return benchApi(req, env, url, p);
+  const sess = await sessionsApi(req, env, url, p, { kvGet, kvSet });
+  if (sess) return sess;
 
   if (p === "/api/state" && req.method === "GET") {
     const profile = await kvGet(env, "profile");
@@ -775,14 +820,39 @@ async function api(req, env, url) {
     });
   }
   if (p === "/api/picks" && req.method === "GET") {
-    const status = url.searchParams.get("status");
-    const q = status
-      ? env.DB.prepare("SELECT * FROM picks WHERE status=? ORDER BY score DESC LIMIT 300").bind(status)
-      : env.DB.prepare("SELECT * FROM picks ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'new' THEN 1 WHEN 'stashed' THEN 2 ELSE 3 END, score DESC LIMIT 400");
-    let rows = (await q.all()).results.map(shapePick);
+    const sel = k => { const v = url.searchParams.get(k); return v && v !== "all" ? v : null; };
+    // capped at MAX_SAFE_INTEGER so a huge offset binds as an integer and returns [] instead of a SQLite type error
+    const int = (k, d) => { const v = url.searchParams.get(k); return v === null ? d : /^\d+$/.test(v) ? Math.min(+v, Number.MAX_SAFE_INTEGER) : NaN; };
+    const status = sel("status"), kind = sel("kind");
+    if (kind && !PICK_KINDS.includes(kind)) return json({ error: `kind must be one of ${PICK_KINDS.join("|")}` }, 400);
+    const sort = url.searchParams.get("sort") || "score";
+    if (!["score", "type", "recent"].includes(sort)) return json({ error: "sort must be score|type|recent" }, 400);
+    // Without limit the old caps stay (300 with a status, 400 without): the Mac agent reads these lists unpaged.
+    const limit = int("limit", status ? 300 : 400), offset = int("offset", 0);
+    if (!(limit >= 1 && limit <= PICKS_MAX_LIMIT)) return json({ error: `limit must be 1-${PICKS_MAX_LIMIT}` }, 400);
+    if (!(offset >= 0)) return json({ error: "offset must be 0 or more" }, 400);
+    const where = [status && "status=?", kind && "kind=?"].filter(Boolean);
+    // id breaks score ties, so pages never overlap or skip a row
+    const byStatus = status ? "" : "CASE status WHEN 'approved' THEN 0 WHEN 'new' THEN 1 WHEN 'stashed' THEN 2 ELSE 3 END, ";
+    // recent: newest on the Hub first across every status (no approved-first grouping), id breaking ties the same way
+    const order = sort === "recent" ? RECENT_ORDER : (sort === "type" ? KIND_RANK + ", " : "") + byStatus + "score DESC, id";
+    let rows = (await env.DB.prepare(`SELECT * FROM picks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .bind(...[status, kind].filter(Boolean), limit, offset).all()).results.map(shapePick);
     // An agent that can't honor include lists would download whole repos (Gemma Scope is hundreds of GB): hold those back.
     if (status === "approved" && url.searchParams.get("include_ok") !== "1") rows = rows.filter(r => !r.extra?.include);
     return json(rows);
+  }
+  // Exact numbers for the dashboard's tabs and type chips: every row, no include-list hold-back.
+  if (p === "/api/picks/counts" && req.method === "GET") {
+    const rows = (await env.DB.prepare("SELECT status, kind, COUNT(*) n FROM picks GROUP BY status, kind").all()).results;
+    const c = { total: 0, by_status: {}, by_kind: {}, by_status_kind: {} };
+    for (const { status, kind, n } of rows) {
+      c.total += n;
+      c.by_status[status] = (c.by_status[status] || 0) + n;
+      c.by_kind[kind] = (c.by_kind[kind] || 0) + n;
+      (c.by_status_kind[status] ||= {})[kind] = n;
+    }
+    return json(c);
   }
   if (p === "/api/picks/status" && req.method === "POST") {
     const { id, status } = await req.json();
@@ -793,9 +863,23 @@ async function api(req, env, url) {
     await env.DB.prepare("UPDATE picks SET status=? WHERE id=?").bind(status, id).run();
     return json({ ok: true });
   }
+  // The Hub as it is now: search by name, owner/name or a pasted link; results say which are already picks.
+  if (p === "/api/hub/search" && req.method === "GET") {
+    const g = k => url.searchParams.get(k) || "";
+    const r = await hubSearch(env, HUB_DEPS, { q: g("q"), kind: g("kind"), sort: g("sort"), format: g("format"), limit: g("limit") })
+      .catch(e => ({ error: `Hugging Face didn't answer: ${e.message}`, status: 502 }));
+    return r.error ? json({ error: r.error }, r.status) : json(r);
+  }
+  if (p === "/api/hub/files" && req.method === "GET") {
+    const r = await hubFiles(env, HUB_DEPS, { repo: url.searchParams.get("repo"), kind: url.searchParams.get("kind") || "model" })
+      .catch(e => ({ error: `Hugging Face didn't answer: ${e.message}`, status: 502 }));
+    return r.error ? json({ error: r.error }, r.status) : json(r);
+  }
+  // Hub dates for picks saved before they were kept, a batch per call; the page repeats it until left is 0.
+  if (p === "/api/picks/dates" && req.method === "POST") return json(await fillDates(env, HUB_DEPS));
   // Add a specific Hub repo as a pick (from chat or the page). It lands as "new" for review.
   if (p === "/api/picks/add" && req.method === "POST") {
-    const { repo, kind, theme, note, source, status, include } = await req.json();
+    const { repo, kind, theme, note, source, status, include, via } = await req.json();
     if (kind === "code") {
       if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return json({ error: "code repo must be owner/name on GitHub" }, 400);
       return json(await addCodePick(env, repo, { theme, note, source, status }));
@@ -803,25 +887,27 @@ async function api(req, env, url) {
     if (!repo || !["model", "dataset", "space"].includes(kind)) return json({ error: "repo and kind (model|dataset|space|code) required" }, 400);
     const existing = await env.DB.prepare("SELECT status FROM picks WHERE id=?").bind(`${kind}:${repo}`).first();
     if (existing?.status === "stashed") return json({ ok: true, id: `${kind}:${repo}`, already: "stashed" });
-    const fields = kind === "model" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "library_name", "tags", "trendingScore"]
-      : kind === "dataset" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "tags", "trendingScore"]
-      : ["usedStorage", "sha", "cardData", "likes", "lastModified", "sdk", "trendingScore"];
+    const fields = kind === "model" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "library_name", "tags", "trendingScore"]
+      : kind === "dataset" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "tags", "trendingScore"]
+      : ["usedStorage", "sha", "cardData", "likes", "lastModified", "createdAt", "sdk", "trendingScore"];
     const info = await hf(`/${kind}s/${repo}?${qs({}, fields)}`, env);
     // An include list downloads only part of a repo (one SAE out of hundreds, one weight format out of six).
     const inc = Array.isArray(include) ? include.filter(g => typeof g === "string" && g && !g.includes("..")).slice(0, 20) : [];
     const sized = await treeSize(env, kind, repo, info.sha, inc).catch(() => null);
     const c = {
       id: `${kind}:${repo}`, kind, repo, sha: info.sha, title: info.cardData?.title || null, summary: note || null,
-      extra: { added: "chat", sdk: info.sdk, ...(inc.length ? { include: inc } : {}) }, size_bytes: sized ?? info.usedStorage ?? null,
-      likes: info.likes, trending: info.trendingScore, lastModified: info.lastModified, gated: String(info.gated ?? false),
+      extra: { added: via === "search" ? "search" : "chat", sdk: info.sdk, ...(inc.length ? { include: inc } : {}) }, size_bytes: sized ?? info.usedStorage ?? null,
+      likes: info.likes, trending: info.trendingScore, lastModified: info.lastModified, created: info.createdAt, gated: String(info.gated ?? false),
       license: info.cardData?.license ? [].concat(info.cardData.license).join(",") : null,
       mlx: info.library_name === "mlx" || (info.tags || []).includes("mlx") || repo.startsWith("mlx-community/"),
       theme: THEMES.some(t => t.id === theme) ? theme : "agents",
     };
-    const { score, reasons, flags } = scoreCandidate(c, 1);
+    let { score, reasons, flags } = scoreCandidate(c, 1);
+    const wb = workBoost(c, await workIndex(env));
+    if (wb) { score = Math.round(Math.min(100, score + wb.points) * 10) / 10; reasons.unshift(wb.reason); }
     reasons.unshift(source || "added from chat");
     if (note) reasons.push(note);
-    await upsertPick(env, c, score, reasons, [], flags, now()).run();
+    await upsertPick(env, c, score, reasons, [], flags, now(), "new", true).run();
     // The agent can approve a like-for-like newer release of something already on the A1.
     if (status === "approved" && existing?.status !== "skipped")
       await env.DB.prepare("UPDATE picks SET status='approved', auto=1 WHERE id=? AND status IN ('new','approved')").bind(c.id).run();
@@ -915,6 +1001,36 @@ async function api(req, env, url) {
     await kvSet(env, "drive_request", dr);
     return json({ ok: true, drive_request: dr });
   }
+  // "Delete" on the Drive map's old versions. The Mac's heartbeat carries it out once no run is going (within a
+  // minute when idle); the agent re-checks every path itself and only removes an old version whose current copy is verified.
+  if (p === "/api/versions-delete" && req.method === "GET") return json({ versions_delete: await kvGet(env, "versions_delete") });
+  if (p === "/api/versions-delete" && req.method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const paths = [...new Set(Array.isArray(body.paths) ? body.paths : [])];
+    const okPath = v => typeof v === "string" && v.length < 400 && /^versions\/[^@]+@[0-9a-f]{4,40}$/.test(v) && !v.split("/").some(seg => seg === ".." || seg === "." || seg === "");
+    if (!paths.length || paths.length > 200 || !paths.every(okPath)) return json({ ok: false, error: "paths must be old versions, like versions/models/mlx/Name@815b83c" }, 400);
+    const known = new Set((((await kvGet(env, "catalog")) || {}).categories || []).find(c => c.id === "versions")?.items?.map(i => i.path) || []);
+    if (!paths.every(v => known.has(v))) return json({ ok: false, error: "That old version isn't on the Drive map any more. Reload and try again." }, 409);
+    const presence = await kvGet(env, "presence");
+    const fresh = presence?.at && Date.now() - Date.parse(presence.at) < 4 * 60e3;
+    if (!fresh || !presence.present) return json({ ok: false, error: "The A1 isn't plugged in, or the Mac hasn't checked in for a few minutes." }, 409);
+    const vd = { state: "pending", paths, at: now(), waiting_for_run: !!presence.busy };
+    await kvSet(env, "versions_delete", vd);
+    return json({ ok: true, versions_delete: vd });
+  }
+  if (p === "/api/versions-delete/ack" && req.method === "POST") {
+    const { state, note, results, freed_bytes, free_bytes } = await req.json();
+    const vd = await kvGet(env, "versions_delete");
+    const res = (Array.isArray(results) ? results : []).slice(0, 200).map(r => ({ path: String(r.path), outcome: r.outcome === "deleted" ? "deleted" : "skipped", why: r.why ? String(r.why).slice(0, 200) : null }));
+    if (vd) await kvSet(env, "versions_delete", { ...vd, state: ["done", "failed"].includes(state) ? state : "failed", note: note || null, results: res,
+      freed_bytes: Number(freed_bytes) || 0, free_bytes: Number(free_bytes) || null, acked_at: now() });
+    // Take what was deleted off the stored Drive map, so the panel is right before the next full catalog push.
+    const gone = new Set(res.filter(r => r.outcome === "deleted").map(r => r.path));
+    const cat = gone.size ? await kvGet(env, "catalog") : null;
+    const vcat = cat?.categories?.find(c => c.id === "versions");
+    if (vcat) { vcat.items = (vcat.items || []).filter(i => !gone.has(i.path)); await kvSet(env, "catalog", cat); }
+    return json({ ok: true });
+  }
   if (p === "/api/drive-request/ack" && req.method === "POST") {
     const { state, note } = await req.json();
     const dr = await kvGet(env, "drive_request");
@@ -953,7 +1069,9 @@ async function api(req, env, url) {
         const all = (await Promise.all(Object.keys(index).map(k => kvGet(env, `presence:${k}`)))).filter(Boolean);
         const active = activePresence(all);
         await kvSet(env, "presence", active);
-        if (active.machine !== m) return json({ ok: true, active: active.machine, run_request: null, license_check: null, license_decisions: {}, drive_request: null });
+        // Coding-session sync goes to every Mac, not only the one with the A1.
+        const sessions = await sessionOrders(env, kvGet).catch(() => ({ on: false }));
+        if (active.machine !== m) return json({ ok: true, active: active.machine, run_request: null, license_check: null, license_decisions: {}, drive_request: null, sessions });
         // hand a pending dashboard request to the heartbeat (ignored after 10 minutes)
         const rr = await kvGet(env, "run_request");
         const live = rr?.state === "pending" && Date.now() - Date.parse(rr.at) < 10 * 60e3;
@@ -963,7 +1081,9 @@ async function api(req, env, url) {
         const pendingLd = Object.fromEntries(Object.entries(ld).filter(([, d]) => d.state === "pending" && Date.now() - Date.parse(d.at) < 60 * 60e3));
         const dr = await kvGet(env, "drive_request");
         const drLive = dr?.state === "pending" && Date.now() - Date.parse(dr.at) < 10 * 60e3;
-        return json({ ok: true, run_request: live ? rr : null, license_check: lcLive ? lc : null, license_decisions: pendingLd, drive_request: drLive ? dr : null });
+        const vd = await kvGet(env, "versions_delete");
+        const vdLive = vd?.state === "pending" && Date.now() - Date.parse(vd.at) < 24 * 3600e3;   // waits out a long run
+        return json({ ok: true, run_request: live ? rr : null, license_check: lcLive ? lc : null, license_decisions: pendingLd, drive_request: drLive ? dr : null, versions_delete: vdLive ? vd : null, sessions });
       }
       await kvSet(env, "activity", { ...body, at: now() });
       return json({ ok: true });
@@ -1038,12 +1158,20 @@ async function api(req, env, url) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname.startsWith("/api/")) {
-      try { return withPrivate(await api(req, env, url)); } catch (e) { return withPrivate(json({ error: e.message }, 500)); }
+      try { return withPrivate(await api(req, env, url, ctx)); } catch (e) { return withPrivate(json({ error: e.message }, 500)); }
     }
-    if (url.pathname === "/robots.txt") return new Response("User-agent: *\nDisallow: /\n", { headers: { "content-type": "text/plain" } });
+    if (url.pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /docs\nDisallow: /\n", { headers: { "content-type": "text/plain" } });
+    // Public product docs. Everything else below stays behind sign-in.
+    if (url.pathname === "/docs" || url.pathname.startsWith("/docs/")) {
+      if (url.pathname !== "/docs") return Response.redirect(new URL("/docs", url).toString(), 301);
+      const r = await env.ASSETS.fetch(new Request(new URL("/docs/", url), req));
+      const h = new Headers(r.headers);
+      h.set("cache-control", "public, max-age=300");
+      return new Response(r.body, { status: r.status, headers: h });
+    }
     if (url.pathname === "/login") return login(req, env);
     if (url.pathname === "/logout") return logout();
     if (!(await signedIn(req, env))) {
@@ -1052,5 +1180,10 @@ export default {
     }
     return withPrivate(await env.ASSETS.fetch(req));
   },
-  async scheduled(_evt, env, ctx) { ctx.waitUntil(scan(env, "cron")); },
+  // Monday: the weekly scan, and last week's coding-session alerts against the 4 weeks before it.
+  // Tuesday: alerts again (same week, replaced), so Macs that were off at the weekend still count.
+  async scheduled(evt, env, ctx) {
+    if (evt.cron !== "0 13 * * 2") ctx.waitUntil(scan(env, "cron"));
+    ctx.waitUntil(sessionAlerts(env).catch(e => console.log(JSON.stringify({ event: "sessions.alerts_failed", error: e.message }))));
+  },
 };

@@ -133,7 +133,7 @@
     { id: "s1", title: "Get the big picture", goal: "Understand the four layers every local AI setup has.", find: () => [], concepts: ["local-stack", "mlx", "parameters"] },
     { id: "s2", title: "Run your first model", goal: "Chat with a small language model, entirely on your Mac.", find: all => all.filter(i => i.kind === "llm").sort((a, b) => a.bytes - b.bytes).slice(0, 2), concepts: ["quantization", "context", "safetensors"] },
     { id: "s3", title: "Search by meaning", goal: "Turn text into vectors, find the nearest match, then rerank. This is how skill selection works.", find: all => all.filter(i => ["embedding", "reranker"].includes(i.kind)).slice(0, 3), concepts: ["embeddings", "rerank"] },
-    { id: "s4", title: "Make a calibrated decision", goal: "Ask a decision model a typed question and read its confidence. The offline version of what jev-gateway does.", find: all => all.filter(i => i.kind === "decision").slice(0, 3), concepts: ["calibration", "decision-models"] },
+    { id: "s4", title: "Make a calibrated decision", goal: "Ask a decision model a typed question and read its confidence. The same question shape jev-gateway asks Jev, Laya and Clef-Flash.", find: all => all.filter(i => i.kind === "decision").slice(0, 3), concepts: ["calibration", "decision-models"] },
     { id: "s5", title: "Query real analytics data", goal: "Run SQL over GA4-shaped event data with DuckDB, no import step.", find: all => all.filter(i => i.kind === "dataset-analytics").slice(0, 2), concepts: ["dataset-formats"] },
     { id: "s6", title: "Give it eyes", goal: "Describe a screenshot or find a button on a page.", find: all => all.filter(i => ["vlm", "ui-agent"].includes(i.kind)).sort((a, b) => a.bytes - b.bytes).slice(0, 2), concepts: ["parameters"] },
     { id: "s7", title: "Turn a web page into data", goal: "Convert HTML to clean Markdown, the first step of any site scan.", find: all => all.filter(i => ["html-reader", "extractor", "text-to-sql"].includes(i.kind)).slice(0, 2), concepts: ["licenses"] },
@@ -145,6 +145,21 @@
     { id: "s13", title: "Predict outputs from inputs", goal: "Train a linear probe on cached activations to predict a property of the input, and compare probes across Pythia's layers and sizes.", find: all => all.filter(i => /pythia|pile-10k/i.test(i.name)).slice(0, 3), concepts: ["probes", "residual-stream"] },
     { id: "s14", title: "Find a circuit", goal: "Reproduce indirect-object identification on GPT-2: patch activations from a corrupted prompt and find the heads that carry the answer. ARENA chapter 1 walks through it.", find: all => all.filter(i => /gpt2$|arena|transformerlens/i.test(i.name)).slice(0, 3), concepts: ["activation-patching", "attribution-patching", "circuits"] },
     { id: "s15", title: "Read features with SAEs", goal: "Decompose GPT-2's residual stream with a sparse autoencoder, find a feature that fires on one concept, then do the same on Gemma 2 2B with a Gemma Scope SAE.", find: all => all.filter(i => i.kind === "sae" || /gemma-2-2b/i.test(i.name)).slice(0, 3), concepts: ["superposition", "sae"] },
+    { id: "s16", title: "Ask typed questions", goal: "Send a decision model a GTM change as state with a noul, a choice and a score question, and read the probabilities it returns. Ollama 0.35 serves the same request at /v1/systemone.", find: all => all.filter(i => i.kind === "decision").slice(0, 3), concepts: ["system-one", "decision-models"] },
+    { id: "s17", title: "Score models on your own work", goal: "Run the gtm-gate suite with agent.py bench and read the leaderboard: pass rate, score on the right answers, and why choose_best picked its winner.", find: all => all.filter(i => i.kind === "decision").slice(0, 3), concepts: ["bench-scoring", "calibration"] },
+    { id: "s18", title: "Turn confidence into a rule", goal: "Apply jev-gateway's select-skill rule (pick at 0.75, shortlist at 0.40, tie under 0.05) and see how the skill-select suite scores it.", find: all => all.filter(i => ["decision", "router"].includes(i.kind)).slice(0, 3), concepts: ["calibration", "bench-scoring"] },
+    { id: "s19", title: "Route through the gateway", goal: "Follow one request from a caller through jev-gateway and AI Gateway to Clef-Flash on the Mac mini, and see Jev take over when the mini is asleep.", find: () => [], concepts: ["fallback", "decision-models"] },
+    { id: "s20", title: "Keep the evidence", goal: "Know where every decision is recorded online (D1, Workers Logs, AI Gateway) and offline (an outbox you replay), and what survives past seven days.", find: () => [], concepts: ["evidence-retention", "fallback"] },
+    { id: "s21", title: "How a container decides", goal: "Trace one dataLayer push through triggers to tags, and see why a case mismatch fires nothing. Check it in GTM Preview.", find: () => [], concepts: ["gtm-container", "datalayer"] },
+    { id: "s22", title: "Read the dataLayer", goal: "Read nested values with a version 2 Data Layer Variable and confirm what it returned on one event in Preview.", find: () => [], concepts: ["datalayer"] },
+    { id: "s23", title: "Consent and double counts", goal: "Check Consent Mode v2 on an ads tag, pause a duplicate purchase tag, and dedupe browser plus server events with one event_id.", find: () => [], concepts: ["consent-mode", "event-dedup"] },
+    { id: "s24", title: "Server-side with Stape", goal: "Follow events from the web container to a server container on Stape, and pick the right server template with the stape-select suite.", find: all => all.filter(i => i.kind === "decision").slice(0, 2), concepts: ["server-side-tagging"] },
+    { id: "s25", title: "Let models check GTM changes", goal: "Run the gtm-debug and gtm-gate suites with agent.py bench and decide which model explains and which model gates.", find: all => all.filter(i => ["llm", "decision"].includes(i.kind)).slice(0, 3), concepts: ["decision-models", "bench-scoring"] },
+    { id: "s26", title: "What a schema is", goal: "Read a JSON Schema and say which fields it requires, what types they are, and what would fail.", find: () => [], concepts: ["json-schema"] },
+    { id: "s27", title: "Build one from examples", goal: "Write a schema from three real examples, then tighten it with enum, pattern and item counts.", find: () => [], concepts: ["json-schema"] },
+    { id: "s28", title: "Make a model fill it", goal: "Ask an extractor for JSON in your shape, then validate the reply and retry on errors.", find: all => all.filter(i => ["html-reader", "extractor", "vlm"].includes(i.kind)).slice(0, 3), concepts: ["constrained-output", "json-schema"] },
+    { id: "s29", title: "Score the output", goal: "Run the html-json suite and read its score: schema validity plus each expected field.", find: all => all.filter(i => ["html-reader", "extractor", "vlm", "ui-agent"].includes(i.kind)).slice(0, 3), concepts: ["bench-scoring", "json-schema"] },
+    { id: "s30", title: "Schemas everywhere", goal: "Write one purchase event as a dataLayer spec, a System One question set and a D1 table, and version it.", find: () => [], concepts: ["schema-versioning", "system-one"] },
   ];
 
   /* ---------- views ---------- */
@@ -227,17 +242,54 @@
     }
     return out;
   }
-  // Previous versions the updater kept. The agent never deletes on the A1, so this is where you decide.
+  // Previous versions the updater kept. The agent only deletes one when you press Delete here.
   function oldVersions() { return (catalog.categories.find(c => c.id === "versions")?.items || []).slice().sort((a, b) => (b.bytes || 0) - (a.bytes || 0)); }
-  const rmCmd = list => list.map(v => `rm -rf ${JSON.stringify(abs(v))}`).join("\n");
+  // Delete: the dashboard asks, the Mac does it. The agent removes an old version only when its current copy is on the
+  // drive with the agent's .verified stamp (written once an update has fully downloaded and checked out), skips
+  // anything else and says why. It waits for a run to finish first.
+  let vdel = null, vdelTimer = null, vdelErr = "", vdelLoaded = false;
+  const vdelBusy = () => vdel?.state === "pending";
+  function vdelNote() {
+    if (vdelErr) return vdelErr;
+    if (!vdel) return "";
+    if (vdel.state === "pending") return vdel.waiting_for_run ? `Queued ${vdel.paths.length}. The Mac deletes them as soon as the current run finishes.` : `Deleting ${vdel.paths.length}. The Mac picks this up within a minute.`;
+    const res = vdel.results || [], del = res.filter(r => r.outcome === "deleted"), skip = res.filter(r => r.outcome !== "deleted");
+    if (vdel.state !== "done") return `Delete failed${vdel.note ? ": " + vdel.note : ""}.`;
+    return `Deleted ${del.length}, freed ${gb(vdel.freed_bytes || 0)}${vdel.free_bytes ? `, ${gb(vdel.free_bytes)} free on the A1` : ""}.` +
+      (skip.length ? ` Skipped ${skip.length}: ${skip.map(r => `${r.path.replace(/^versions\//, "")} (${r.why || "not removed"})`).join("; ")}.` : "");
+  }
+  function vdelApply(vd) {
+    const was = vdel?.state; vdel = vd || null;
+    if (vdel?.state === "done" && was === "pending" && catalog) {
+      const gone = new Set((vdel.results || []).filter(r => r.outcome === "deleted").map(r => r.path));
+      const vc = catalog.categories.find(c => c.id === "versions"); if (vc) vc.items = (vc.items || []).filter(i => !gone.has(i.path));
+    }
+    clearTimeout(vdelTimer);
+    if (vdelBusy()) vdelTimer = setTimeout(vdelPoll, 10e3);
+  }
+  async function vdelPoll() {
+    try { vdelApply((await window.call("/api/versions-delete")).versions_delete); } catch { vdelTimer = setTimeout(vdelPoll, 20e3); return; }
+    if (mode === "space") rerender();
+  }
+  async function vdelAsk(list) {
+    const paths = list.map(v => v.path); if (!paths.length || vdelBusy()) return;
+    vdelErr = "";
+    try {
+      const r = await window.call("/api/versions-delete", { method: "POST", body: JSON.stringify({ paths }) });
+      if (r.ok === false) vdelErr = r.error || "Could not queue the delete."; else vdelApply(r.versions_delete);
+    } catch (e) { vdelErr = String(e?.message || e || "Could not reach the dashboard."); }
+    rerender();
+  }
   function versionsHtml() {
-    const vs = oldVersions(); if (!vs.length) return "";
-    const total = vs.reduce((t, v) => t + (v.bytes || 0), 0);
+    const vs = oldVersions(), note = vdelNote();
+    if (!vs.length && !note) return "";
+    const total = vs.reduce((t, v) => t + (v.bytes || 0), 0), queued = new Set(vdelBusy() ? vdel.paths : []);
     return `<section class="m-old" aria-label="Old versions">
-      <div class="m-old-head"><div><b>Old versions you can delete · ${gb(total)}</b>
-        <p class="meta">Kept when a newer revision was downloaded. The current copy of each is already on the drive, so these are only needed if you want to go back. The agent never deletes on the A1; run the command yourself with the A1 plugged in.</p></div>
-        <button class="btn" data-rmall>Copy delete command for all</button></div>
-      <ul>${vs.map(v => `<li><code>${esc(v.path)}</code><span>${gb(v.bytes)}</span><small>current: ${esc(v.meta?.replaced_by || "?")}</small><button class="btn" data-rm="${esc(v.path)}">Copy command</button></li>`).join("")}</ul>
+      <div class="m-old-head"><div><b>${vs.length ? `Old versions you can delete · ${gb(total)}` : "Old versions"}</b>
+        ${vs.length ? `<p class="meta">Kept when a newer revision was downloaded. The current copy of each is already on the drive, so these are only needed if you want to go back. Delete asks the Mac to remove them from the A1: it only removes an old version when the current copy is on the drive and verified, skips anything else, and waits for a run to finish first. Deleted versions can't be brought back.</p>` : ""}
+        ${note ? `<p class="meta m-old-note" role="status">${esc(note)}</p>` : ""}</div>
+        ${vs.length ? `<button class="btn" data-rmall ${vdelBusy() ? "disabled" : ""}>Delete all ${vs.length}</button>` : ""}</div>
+      <ul>${vs.map(v => `<li><code>${esc(v.path)}</code><span>${gb(v.bytes)}</span><small>current: ${esc(v.meta?.replaced_by || "?")}</small><button class="btn" data-rm="${esc(v.path)}" ${vdelBusy() ? "disabled" : ""}>${queued.has(v.path) ? "Queued" : "Delete"}</button></li>`).join("")}</ul>
     </section>`;
   }
   function spaceView() { return `${versionsHtml()}<p class="meta" style="margin:0 0 8px">Blocks are grouped by job and sized by disk space (square-root scaled so small items stay clickable).</p><div class="tm" id="m-tm"></div>`; }
@@ -650,9 +702,10 @@
     $$("#m-body [data-step]").forEach(b => b.onclick = () => { const s = b.dataset.step; stepsDone.has(s) ? stepsDone.delete(s) : stepsDone.add(s); store.set("a1-steps", [...stepsDone]); rerender(); });
     if (mode === "space") {
       drawTreemap();
-      const copy = async (b, text) => { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Copy failed"; } setTimeout(() => b.textContent = b.dataset.rmall != null ? "Copy delete command for all" : "Copy command", 2000); };
-      $$("[data-rm]").forEach(b => b.onclick = () => copy(b, rmCmd(oldVersions().filter(v => v.path === b.dataset.rm))));
-      const all = $("[data-rmall]"); if (all) all.onclick = () => copy(all, rmCmd(oldVersions()));
+      $$("[data-rm]").forEach(b => b.onclick = () => vdelAsk(oldVersions().filter(v => v.path === b.dataset.rm)));
+      const all = $("[data-rmall]"); if (all) all.onclick = () => vdelAsk(oldVersions());
+      // A delete queued earlier (another tab, or before a reload) is still shown as queued.
+      if (!vdelLoaded) { vdelLoaded = true; window.call("/api/versions-delete").then(r => { if (r.versions_delete?.state === "pending") { vdelApply(r.versions_delete); if (mode === "space") rerender(); } }).catch(() => { vdelLoaded = false; }); }
     }
     if (mode === "path" && window.Lessons) window.Lessons.wire(lessonCtx()); else window.Lessons?.kill();
     // Animate only what is near the top; everything else is visible at rest.
@@ -711,7 +764,7 @@
   .m-panel p{margin:0} .m-panel a{color:var(--accent)}
   .m-old{border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:10px;background:var(--panel);padding:14px 16px;margin:0 0 16px}
   .m-old-head{display:flex;gap:14px;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}
-  .m-old-head b{font:600 14px "IBM Plex Mono",monospace}.m-old-head p{margin:4px 0 0;max-width:70ch}
+  .m-old-head b{font:600 14px "IBM Plex Mono",monospace}.m-old-note{color:var(--ink)}.m-old .btn[disabled]{opacity:.5;cursor:default}.m-old-head p{margin:4px 0 0;max-width:70ch}
   .m-old ul{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:6px}
   .m-old li{display:grid;grid-template-columns:minmax(0,1fr) 70px minmax(0,160px) auto;gap:10px;align-items:center;font-size:13px}
   .m-old li code{overflow-wrap:anywhere}.m-old li span{font:600 12.5px "IBM Plex Mono",monospace;text-align:right}.m-old li small{color:var(--mute);overflow-wrap:anywhere}

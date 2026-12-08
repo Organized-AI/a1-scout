@@ -8,15 +8,17 @@ When the A1 drive (matched by volume UUID, not just name) is present it:
      (the old copy moves to stash/versions/<path>@<old sha>; nothing is overwritten or deleted),
   3. looks for newer releases in the same model families (Qwen3.8 -> Qwen3.9, same size and quant),
   4. runs a Hub scan for new complementary picks (on every mount; at most once an hour),
-  5. downloads approved picks into /Volumes/A1/stash (never deletes, never writes outside it),
+  5. downloads approved picks into /Volumes/A1/stash (never writes outside it; the only delete is an old version you ask for from the Drive map),
   6. rebuilds the drive catalog behind the map view, and
   7. shows a macOS notification with what changed.
 When the A1 is not present on the weekly timer, it only reminds you to plug it in.
 
-Usage: agent.py [mount|weekly|now|catalog|status|heartbeat|updates [--dry-run]|bench <suite|all> [--fresh] [--model PATH]]
+Usage: agent.py [mount|weekly|now|catalog|status|heartbeat|sessions [loop|now|all]|updates [--dry-run]|bench <suite|all> [--fresh] [--model PATH]]
+`sessions` syncs this Mac's Claude and Codex session summaries to the dashboard (the heartbeat starts it every 15 minutes
+once "Connect coding sessions" is on; see sync_sessions).
 `bench` runs the A1 Bench task banks (tests/bench) against stash models, one model at a time (see bench.py).
 """
-import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
+import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request, zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -304,6 +306,45 @@ def drive_request(dr, present, busy):
     return ack("failed", f"unknown action {action!r}")
 
 
+OLD_VERSION_RE = re.compile(r"^versions/[^@]+@[0-9a-f]{4,40}$")
+
+
+def delete_old_version(rel):
+    """Remove one kept old version, stash/versions/<path>@<sha>, if and only if its current copy is on the drive with
+    the agent's .verified stamp. Returns (deleted, why not, bytes freed). The one place the agent deletes on the A1."""
+    rel = str(rel)
+    if not OLD_VERSION_RE.match(rel) or any(seg in ("", ".", "..") for seg in rel.split("/")):
+        return False, "not an old-version path", 0
+    old = STASH / rel
+    cur = STASH / rel[len("versions/"):].rsplit("@", 1)[0]
+    vroot = os.path.realpath(STASH / "versions") + os.sep
+    if old.is_symlink() or not os.path.realpath(old).startswith(vroot) or not inside_stash(old):
+        return False, "outside stash/versions", 0
+    if not old.is_dir():
+        return False, "old copy missing", 0
+    if cur.is_symlink() or not cur.is_dir() or not (cur / ".verified").is_file():
+        return False, "current copy not verified", 0
+    size = walk_size(old)[0]
+    try:
+        shutil.rmtree(old)
+    except OSError as e:
+        return False, f"could not delete: {e}"[:200], 0
+    return True, None, size
+
+
+def versions_delete(vd, present, busy):
+    """"Delete" on the Drive map's old versions. Waits (stays pending) while a run is going or the A1 is away."""
+    if not present or busy:
+        return
+    results, freed = [], 0
+    for rel in (vd.get("paths") or [])[:200]:
+        ok, why, size = delete_old_version(rel)
+        freed += size
+        results.append({"path": rel, "outcome": "deleted" if ok else "skipped", "why": why})
+        log(f"old version {'deleted' if ok else 'skipped'}: {rel}" + (f" ({why})" if why else f" ({size/1e9:.2f} GB)"))
+    api("/api/versions-delete/ack", "POST", {"state": "done", "results": results, "freed_bytes": freed, "free_bytes": free_bytes()})
+
+
 def a1_present():
     """True only for the real A1: mounted at the expected path with the expected volume UUID."""
     if not MOUNT.is_dir():
@@ -327,10 +368,17 @@ def inside_stash(p: Path):
 
 # ---------------------------------------------------------------- catalog
 
-def walk_size(p: Path):
+DATA_EXTS = ("parquet", "jsonl", "json", "arrow", "csv", "tsv", "txt", "zst", "gz")
+
+
+def walk_stats(p: Path, tick=None):
+    """Bytes, file count and data-file formats under p, in one pass. Every file costs a stat, which on the A1's exFAT is
+    slow: ~400k files took 25+ minutes, so build_catalog only calls this for items that changed (see Sizes).
+    tick(files) is called every 5,000 files, so a long walk keeps the dashboard's status moving."""
     total = files = 0
+    exts = {}
     if p.is_file():
-        return p.stat().st_size, 1
+        return p.stat().st_size, 1, {}
     for root, dirs, fs in os.walk(p):
         dirs[:] = [d for d in dirs if d not in (".git",)]
         for f in fs:
@@ -340,8 +388,89 @@ def walk_size(p: Path):
                 total += os.lstat(os.path.join(root, f)).st_size
                 files += 1
             except OSError:
-                pass
-    return total, files
+                continue
+            if tick and files % 5000 == 0:
+                tick(files)
+            e = f.rsplit(".", 1)[1].lower() if "." in f else ""
+            if e in DATA_EXTS:
+                exts[e] = exts.get(e, 0) + 1
+    return total, files, exts
+
+
+def walk_size(p: Path):
+    return walk_stats(p)[:2]
+
+
+SIZE_CACHE_DAYS = 7     # every cached item is measured again 7-10 days after it last was (spread by path), for changes deep inside
+
+
+class Sizes:
+    """Item sizes kept on the A1 itself (stash/.a1scout/sizes.json), so the cache travels with the drive between Macs and
+    the Pi. An item is measured again when its folder's mtime or its .verified stamp changed (every download and update
+    rewrites .verified), when it's new, or when its entry is older than SIZE_CACHE_DAYS (+0-3 days). Items not seen in a
+    read drop out on save, so deleted folders don't linger. full=True ignores the cache and measures everything."""
+
+    def __init__(self, path: Path, full=False, now=time.time):
+        self.path, self.now = path, now
+        self.old = {} if full else self._load()
+        self.new, self.measured, self.cached = {}, 0, 0
+        self.tick = None    # passed to walk_stats for items that are measured
+
+    def _load(self):
+        try:
+            d = json.loads(self.path.read_text())
+            return d["items"] if d.get("v") == 1 and isinstance(d.get("items"), dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def fingerprint(p: Path):
+        st = p.stat()
+        try:
+            v = (p / ".verified").stat()
+            stamp = [v.st_mtime_ns, v.st_size]
+        except OSError:
+            stamp = None
+        return [st.st_mtime_ns, stamp]
+
+    def ttl(self, rel):
+        return SIZE_CACHE_DAYS * 86400 + zlib.crc32(rel.encode()) % (3 * 86400)
+
+    def get(self, rel, p: Path, cache=True):
+        """(bytes, files, formats) for one item. Files are a single stat, so they're never cached."""
+        if rel in self.new:
+            e = self.new[rel]
+            return e["bytes"], e["files"], e.get("formats") or {}
+        if not p.is_dir():
+            return walk_stats(p)
+        fp = self.fingerprint(p)
+        e = self.old.get(rel)
+        if cache and e and e.get("fp") == fp and self.now() - e.get("at", 0) < self.ttl(rel):
+            self.cached += 1
+            self.new[rel] = e
+            return e["bytes"], e["files"], e.get("formats") or {}
+        b, f, ex = walk_stats(p, self.tick)
+        self.measured += 1
+        self.new[rel] = {"fp": fp, "bytes": b, "files": f, "formats": ex, "at": self.now()}
+        return b, f, ex
+
+    def save(self):
+        """Best effort: a read-only or full drive still gets a catalog, just without a cache for next time."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps({"v": 1, "items": self.new}))
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log(f"size cache not saved: {e}")
+
+
+_SIZES = [None]         # the Sizes in use while build_catalog runs
+
+
+def measure(rel, d: Path, cache=True):
+    s = _SIZES[0]
+    return s.get(rel, d, cache) if s else walk_stats(d)
 
 
 def front_matter(readme: Path):
@@ -439,23 +568,18 @@ def describe_model(d: Path, rel):
     return model_type_of(d.name, cfg, d), {k: v for k, v in meta.items() if v not in (None, [], "")}, para
 
 
-def describe_dataset(d: Path):
+def describe_dataset(d: Path, exts=None):
+    """exts: the formats from the item's measurement, so the dataset isn't walked a second time just to count them."""
     fm, para = front_matter(d / "README.md")
-    exts = {}
-    for root, _, fs in os.walk(d):
-        for f in fs:
-            if f.startswith("._") or "." not in f:
-                continue
-            e = f.rsplit(".", 1)[1].lower()
-            if e in ("parquet", "jsonl", "json", "arrow", "csv", "tsv", "txt", "zst", "gz"):
-                exts[e] = exts.get(e, 0) + 1
+    if exts is None:
+        exts = walk_stats(d)[2]
     meta = {"formats": exts, "license": fm.get("license"), "tasks": fm.get("task_categories"),
             "size_category": fm.get("size_categories"), "pretty_name": fm.get("pretty_name")}
     return {k: v for k, v in meta.items() if v not in (None, [], "", {})}, para
 
 
-def item(name, rel, typ, d, meta=None, summary="", group=None, prov=None):
-    size, files = walk_size(d)
+def item(name, rel, typ, d, meta=None, summary="", group=None, prov=None, cache=True):
+    size, files, _ = measure(rel, d, cache)
     it = {"name": name, "path": rel, "type": typ, "bytes": size, "files": files, "meta": meta or {}, "summary": summary}
     if group:
         it["group"] = group
@@ -465,45 +589,74 @@ def item(name, rel, typ, d, meta=None, summary="", group=None, prov=None):
     return it
 
 
-def build_catalog():
+def build_catalog(progress=None, full=False):
+    """The drive map. Sizes come from the on-drive cache (Sizes) unless an item changed; progress(section, i, n) is told
+    where the read is, and progress(section, i, n, files) every 5,000 files of an item being measured. full=True measures
+    every item again."""
+    t0, sizes = time.time(), Sizes(STASH / ".a1scout" / "sizes.json", full=full)
+    prog, at = progress or (lambda *a: None), [None]
+
+    def step(section, i, n):
+        at[0] = (section, i, n)
+        prog(section, i, n, None)
+    sizes.tick = lambda files: at[0] and prog(*at[0], files)
+    _SIZES[0] = sizes
+    try:
+        c = _build_catalog(step)
+    finally:
+        _SIZES[0] = None
+    sizes.save()
+    c["read"] = {"measured": sizes.measured, "cached": sizes.cached, "seconds": round(time.time() - t0, 1), "full": bool(full)}
+    return c
+
+
+def _build_catalog(progress):
     prov = provenance()
     cats = []
+
+    def each(section, seq):
+        seq = list(seq)
+        for i, x in enumerate(seq, 1):
+            progress(section, i, len(seq))
+            yield x
 
     def cat(cid, label, items):
         items = [i for i in items if i]
         cats.append({"id": cid, "label": label, "path": cid, "bytes": sum(i["bytes"] for i in items), "items": sorted(items, key=lambda i: -i["bytes"])})
 
     # Models: loose model folders plus the mlx/ gguf/ hf/ groups.
-    models = []
+    models, mdirs = [], []
     mroot = STASH / "models"
     for d in sorted(p for p in mroot.iterdir() if p.is_dir() and not p.name.startswith(".")) if mroot.is_dir() else []:
         if (d / "config.json").exists() or any(d.glob("*.gguf")) or any(d.glob("*.safetensors")):
-            typ, meta, para = describe_model(d, f"models/{d.name}")
-            models.append(item(d.name, f"models/{d.name}", typ, d, meta, para, "models", prov))
+            mdirs.append((d, f"models/{d.name}", "models"))
         else:
-            for m in sorted(p for p in d.iterdir() if p.is_dir() and not p.name.startswith(".")):
-                typ, meta, para = describe_model(m, f"models/{d.name}/{m.name}")
-                models.append(item(m.name, f"models/{d.name}/{m.name}", typ, m, meta, para, d.name, prov))
+            mdirs += [(m, f"models/{d.name}/{m.name}", d.name) for m in sorted(p for p in d.iterdir() if p.is_dir() and not p.name.startswith("."))]
+    for m, rel, group in each("models", mdirs):
+        typ, meta, para = describe_model(m, rel)
+        models.append(item(m.name, rel, typ, m, meta, para, group, prov))
     cat("models", "Models", models)
 
     ds = []
     droot = STASH / "datasets"
-    for g in sorted(p for p in droot.iterdir() if p.is_dir()) if droot.is_dir() else []:
-        for d in sorted(p for p in g.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            meta, para = describe_dataset(d)
-            typ = "dataset-analytics" if "ga4" in (g.name + d.name).lower() else "dataset"
-            ds.append(item(d.name, f"datasets/{g.name}/{d.name}", typ, d, meta, para, g.name, prov))
+    dsets = [(g, d) for g in (sorted(p for p in droot.iterdir() if p.is_dir()) if droot.is_dir() else [])
+             for d in sorted(p for p in g.iterdir() if p.is_dir() and not p.name.startswith("."))]
+    for g, d in each("datasets", dsets):
+        rel = f"datasets/{g.name}/{d.name}"
+        meta, para = describe_dataset(d, measure(rel, d)[2])     # one walk gives size, files and formats
+        typ = "dataset-analytics" if "ga4" in (g.name + d.name).lower() else "dataset"
+        ds.append(item(d.name, rel, typ, d, meta, para, g.name, prov))
     cat("datasets", "Datasets", ds)
 
     sp = []
-    for d in sorted(x for x in (STASH / "spaces").glob("*/") if not x.name.startswith(".")) if (STASH / "spaces").is_dir() else []:
+    for d in each("spaces", sorted(x for x in (STASH / "spaces").glob("*/") if not x.name.startswith(".")) if (STASH / "spaces").is_dir() else []):
         fm, para = front_matter(d / "README.md")
         sp.append(item(d.name, f"spaces/{d.name}", "space", d, {k: fm.get(k) for k in ("sdk", "title", "license", "app_file") if fm.get(k)}, para, None, prov))
     cat("spaces", "Spaces (apps)", sp)
 
     code = []
     croot = STASH / "code"
-    for d in sorted(p for p in croot.iterdir() if p.is_dir() and not p.name.startswith(".")) if croot.is_dir() else []:
+    for d in each("code", sorted(p for p in croot.iterdir() if p.is_dir() and not p.name.startswith(".")) if croot.is_dir() else []):
         commit = (croot / f"{d.name}.commit").read_text().strip() if (croot / f"{d.name}.commit").exists() else None
         lang = next((l for f, l in (("pyproject.toml", "Python"), ("setup.py", "Python"), ("package.json", "JavaScript/TypeScript"),
                                     ("go.mod", "Go"), ("CMakeLists.txt", "C/C++"), ("Cargo.toml", "Rust")) if (d / f).exists()), None)
@@ -545,20 +698,19 @@ def build_catalog():
         corp.append(item(d.name, f"corpora/{d.parent.name}/{d.name}", "private-corpus", d, {}, ""))  # names and sizes only
     cat("corpora", "Your own corpora (private)", corp)
 
-    vers = []
+    vers, vdirs = [], []
     vroot = STASH / "versions"
     for root, dirs, _ in os.walk(vroot) if vroot.is_dir() else []:
-        for d in [x for x in dirs if "@" in x and not x.startswith(".")]:
-            full = Path(root) / d
-            rel = str(full.relative_to(STASH))
-            vers.append(item(d, rel, "folder", full, {"replaced_by": str(full.relative_to(vroot)).rsplit("@", 1)[0]},
-                             "Previous version, kept when a newer revision was downloaded.", full.relative_to(vroot).parts[0]))
+        vdirs += [Path(root) / x for x in dirs if "@" in x and not x.startswith(".")]
         dirs[:] = [x for x in dirs if "@" not in x]
+    for full in each("old versions", vdirs):
+        vers.append(item(full.name, str(full.relative_to(STASH)), "folder", full, {"replaced_by": str(full.relative_to(vroot)).rsplit("@", 1)[0]},
+                         "Previous version, kept when a newer revision was downloaded.", full.relative_to(vroot).parts[0]))
     cat("versions", "Previous versions", vers)
 
     misc = []
     if (STASH / "manifests").is_dir():
-        misc.append(item("manifests", "manifests", "manifests", STASH / "manifests", {}, ""))
+        misc.append(item("manifests", "manifests", "manifests", STASH / "manifests", {}, "", cache=False))  # appended to in place
     scripts = [f for f in list((STASH / "scripts").glob("*.py")) + list(STASH.glob("*.py")) if not f.name.startswith(".")]
     for f in scripts:
         misc.append(item(f.name, str(f.relative_to(STASH)), "script", f, {}, ""))
@@ -678,6 +830,7 @@ def activity(force=False, **kw):
 MANY_FILES = 2000       # from here on a repo is tracked by hf's own file counter, not by measuring the drive
 PROGRESS = STATE_DIR / "scout-progress.json"   # the running download's latest numbers, for the heartbeat to read
 FETCH_RE = re.compile(r"Fetching (\d+) files:[^\r\n]*?(\d+)/(\d+)")
+FETCH_OPEN_RE = re.compile(r"Fetching \.\.\. files:\s*(\d+)it")   # big repos: hf lists the tree as it goes, so no total
 
 
 def files_size(p: Path, budget_s=None):
@@ -714,11 +867,28 @@ def disk_size(p: Path, budget_s=None):
 
 
 def fetch_progress(text):
-    """(files done, files in all) from the last "Fetching N files: ... done/N" line `hf download` printed, or None."""
-    m = None
+    """(files done, files in all or None) from the last "Fetching ..." line `hf download` printed, or None.
+    Small repos print "Fetching 10 files: ... 3/10"; repos too big for the Hub to count print "Fetching ... files: 812it"."""
+    m = o = None
     for m in FETCH_RE.finditer(text):
         pass
-    return (int(m.group(2)), int(m.group(3))) if m and int(m.group(3)) else None
+    for o in FETCH_OPEN_RE.finditer(text):
+        pass
+    if m and int(m.group(3)) and (not o or m.start() > o.start()):
+        return int(m.group(2)), int(m.group(3))
+    return (int(o.group(1)), None) if o else None
+
+
+def repo_file_count(args):
+    """How many files the `hf download` command in args will fetch, counted from the Hub's file list (None if unknown)."""
+    try:
+        a = args[args.index("download") + 1:]
+        opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
+        inc = [a[i + 1] for i, v in enumerate(a[:-1]) if v == "--include"]
+        files = hub_tree(opt("--repo-type", "model"), a[0], opt("--revision", "main"))
+        return sum(1 for f in files if not inc or any(fnmatch.fnmatch(f, g) for g in inc)) or None
+    except Exception:
+        return None
 
 
 def save_progress(cur):
@@ -737,7 +907,42 @@ def last_progress(repo, max_age_s=120):
         return None
 
 
-def hf_download(args, dest: Path, total: int):
+TRANSIENT_RE = re.compile(r"ReadTimeout|ConnectTimeout|ConnectError|RemoteProtocolError|ConnectionError|Connection reset|"
+                          r"Temporary failure in name resolution|50[234] (?:Server Error|Bad Gateway|Service Unavailable)|IncompleteRead", re.I)
+HF_TRIES = 4            # one dropped connection must not end a 100,000-file download; hf resumes where it stopped
+RATE_RE = re.compile(r"429 Client Error|Too Many Requests|rate limit", re.I)
+RATE_TRIES = 12         # Hugging Face counts requests in 5-minute windows; without a login a big repo hits the cap repeatedly
+RATE_PAUSE_S = 330
+
+
+def hf_download(args, dest: Path, total: int, count_files=repo_file_count, once=None, pause=30, rate_pause=RATE_PAUSE_S):
+    """hf_download_once, tried again when it dies of a network hiccup (up to HF_TRIES) or of Hugging Face's rate
+    limit (up to RATE_TRIES, after waiting out the 5-minute window). Each try resumes the last."""
+    once = once or hf_download_once
+    net = rate = 0
+    while True:
+        r = once(args, dest, total, count_files)
+        said = (r.stderr or "") + (r.stdout or "")
+        if r.returncode == 0 or LICENSE_RE.search(said) or (GONE_RE.search(said) and not RATE_RE.search(said)):
+            return r
+        if RATE_RE.search(said):
+            rate += 1
+            if rate >= RATE_TRIES:
+                return r
+            log(f"  Hugging Face rate limit (not logged in: `hf auth login` raises it); waiting {rate_pause // 60} min, then resuming, try {rate + 1} of {RATE_TRIES}")
+            activity(force=True, current={**(ACT.get("current") or {}), "rate": 0, "eta_s": None, "note": "waiting out Hugging Face's rate limit"})
+            time.sleep(rate_pause)
+        elif TRANSIENT_RE.search(said):
+            net += 1
+            if net >= HF_TRIES:
+                return r
+            log(f"  hf download hit a network error ({TRANSIENT_RE.search(said).group(0)}); resuming, try {net + 1} of {HF_TRIES}")
+            time.sleep(pause)
+        else:
+            return r
+
+
+def hf_download_once(args, dest: Path, total: int, count_files=repo_file_count):
     """Run `hf download` and report progress, speed and time left while it runs.
 
     Progress comes from hf's own "Fetching N files" counter, which costs nothing. The drive is only measured for
@@ -745,18 +950,28 @@ def hf_download(args, dest: Path, total: int):
     dataset of 100,000+ small files, walking the folder every 15 s took longer than 15 s, so the walk ran
     non-stop against the download on the same USB drive and the numbers it produced were stale or wrong."""
     e = dict(os.environ, PATH=PATH_EXTRA + ":" + os.environ.get("PATH", ""))
+    e.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")   # hf's default is 10 s per read; one slow response ended a two-hour download
+    e.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
     out, err, files, stop = [], [""], [None], threading.Event()
+
+    counted = []                                # the repo's file count, once looked up for a repo hf could not count
 
     def read_err():
         for chunk in iter(lambda: os.read(proc.stderr.fileno(), 65536), b""):
             err[0] = (err[0] + chunk.decode("utf-8", "replace"))[-8000:]
-            files[0] = fetch_progress(err[0]) or files[0]
+            got = fetch_progress(err[0])
+            if got and got[1] is None:
+                if not counted:
+                    counted.append(None)
+                    threading.Thread(target=lambda: counted.__setitem__(0, count_files(args)), daemon=True).start()
+                got = (got[0], max(counted[0], got[0])) if counted[0] else got
+            files[0] = got or files[0]
 
     def read_out():
         out.append(proc.stdout.read().decode("utf-8", "replace"))
 
-    many = lambda: bool(files[0]) and files[0][1] >= MANY_FILES
+    many = lambda: bool(files[0]) and (files[0][1] or 0) >= MANY_FILES
     disk = []                                   # (time, bytes) measured on the drive
 
     def sampler():
@@ -778,7 +993,7 @@ def hf_download(args, dest: Path, total: int):
                 proc.wait(timeout=15)
                 break
             except subprocess.TimeoutExpired:
-                extra = {"done_files": files[0][0], "total_files": files[0][1]} if files[0] else {}
+                extra = {"done_files": files[0][0], **({"total_files": files[0][1]} if files[0][1] else {})} if files[0] else {}
                 if many():
                     est.append((time.time(), total * files[0][0] / files[0][1])); del est[:-8]
                     samples = est
@@ -798,6 +1013,7 @@ def hf_download(args, dest: Path, total: int):
         stop.set()
     for t in readers:
         t.join(timeout=10)
+    proc.stdout.close(); proc.stderr.close()
     return subprocess.CompletedProcess(args, proc.returncode, "".join(out), err[0])
 
 
@@ -837,6 +1053,42 @@ def hub_access(repo, kind="model", http=None):
         return "unknown"
     st, _ = http(f"{hub_url(repo, kind)}/resolve/main/{urllib.parse.quote(probe[0])}", "HEAD")
     return "granted" if st in (200, 302, 307) else "blocked" if st in (401, 403) else "unknown"
+
+
+GONE_RE = re.compile(r"not found|RepositoryNotFound|404 Client Error|Invalid username or password", re.I)
+
+
+def hub_gone(repo, kind="model", http=None):
+    """True when Hugging Face no longer serves this repo to anyone: its page answers 401 or 404 (removed, renamed
+    or made private). A gated repo still shows its page, so it is not "gone"; no answer at all is not proof either."""
+    st, _ = (http or _hf_http)(f"{HF_SITE}/api/{kind}s/{repo}", "GET")
+    return st in (401, 404)
+
+
+def hf_token_ok(http=None):
+    """Can a 401 from the Hub be believed? With no token configured, yes (the Hub answers 401 for a removed or private
+    repo). With a token, only when the Hub still accepts it (whoami 200): a revoked or expired token turns every request
+    into 401 "Invalid username or password", which must not read as every approved repo being gone."""
+    if "authorization" not in hf_headers():
+        return True
+    st, _ = (http or _hf_http)(f"{HF_SITE}/api/whoami-v2", "GET")
+    return st == 200
+
+
+def gone_from_hub(said, repo, kind="model", http=None):
+    """True only when a failed download's output says not found, it isn't a license gate, the Hub answers 401/404 for
+    the repo, and this Mac's token (if any) is still valid. Only then is the pick retired."""
+    return bool(said and GONE_RE.search(said) and not LICENSE_RE.search(said)
+                and hub_gone(repo, kind, http=http) and hf_token_ok(http=http))
+
+
+def retire_pick(p):
+    """Skip a pick whose repo is gone, so it stops failing on every run and stops counting toward the queue."""
+    try:
+        api("/api/picks/status", "POST", {"id": p.get("id") or f"{p['kind']}:{p['repo']}", "status": "skipped"})
+        return True
+    except Exception:
+        return False
 
 
 def licenses():
@@ -1228,6 +1480,13 @@ def fetch_approved(spent=0):
             if not ok:
                 log(f"  hf download failed: {(r.stderr or r.stdout)[-400:]}")
         if not ok:
+            said = (r.stderr or "") + (r.stdout or "") if p["kind"] not in ("paper", "code") else ""
+            if gone_from_hub(said, p["repo"], p["kind"]):
+                skipped = retire_pick(p)
+                log(f"  {p['repo']} is no longer on Hugging Face (removed, renamed or made private)" + ("; pick skipped" if skipped else ""))
+                waiting.append((p["repo"], "no longer on Hugging Face (removed, renamed or made private); skipped, nothing to download"
+                                if skipped else "no longer on Hugging Face (removed, renamed or made private)"))
+                continue
             refused = p["kind"] not in ("paper", "code") and LICENSE_RE.search((r.stderr or "") + (r.stdout or ""))
             waiting.append((p["repo"], f"needs license: accept the terms at https://huggingface.co/{p['repo']}, then it downloads next mount"
                             if refused else "download failed; retries next mount"))
@@ -1589,6 +1848,12 @@ def push_profile(catalog):
     log(f"profile pushed: {res.get('repos')} repos, {res.get('inventory')} inventory names")
 
 
+def log_read(catalog):
+    r = catalog.get("read") or {}
+    log(f"drive read in {r.get('seconds')} s: {r.get('measured')} items measured, {r.get('cached')} from the size cache"
+        + (" (full re-measure)" if r.get("full") else ""))
+
+
 def push_catalog(catalog):
     res = api("/api/catalog", "POST", json.dumps(catalog), raw=True)
     log(f"catalog pushed: {sum(len(c['items']) for c in catalog['categories'])} items, {res.get('bytes')} bytes")
@@ -1651,9 +1916,19 @@ def run_mounted(trigger):
     activity(force=True, state="running", trigger=trigger, started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
              phase="Reading the drive", current=None, queue=[], done=[], waiting=[], summary=None, blocked=None)
     wait_for_drive()
-    catalog = build_catalog()
+    catalog = build_catalog(progress=lambda section, i, n, files: activity(
+        phase=f"Reading the drive · {section} {i} of {n}" + (f" · {files:,} files" if files else "")))
+    log_read(catalog)
     push_catalog(catalog)
     push_profile(catalog)
+    if STASH.is_dir() and not os.access(STASH, os.W_OK):
+        # macOS can mount the A1 read-only. Every write then fails, so stop here instead of retrying on each mount.
+        hint = "The A1 is mounted read-only, so nothing can be written to it. Check the drive or its enclosure, then plug it in again."
+        log("A1 is read-only; skipping updates, downloads and the scan")
+        notify("A1 Scout", hint)
+        activity(force=True, state="idle", phase="The A1 is read-only", current=None, queue=[], summary=hint)
+        s = load_state(); s["last_mount_run"] = time.time(); save_state(s)
+        return
     activity(force=True, phase="Checking stashed items for updates", needs_license=sorted(needs_license()))
     report, spent = run_updates(catalog)
     activity(force=True, phase="Scanning Hugging Face for new picks", current=None, check=None)
@@ -1745,8 +2020,137 @@ def license_heartbeat(resp, present, busy):
             pass
 
 
+# ---------- coding sessions ----------
+# Every Mac with the agent (A1 plugged in or not) reads its own Claude and Codex history with the Scout connector's
+# reader and privacy filter (agent/scout-connect, Node), uploads the summaries, then advances its own cursor.
+# Only counts and names leave the Mac: tools, commands, languages, packages, models, tokens. Never prompts, code or paths.
+SESSIONS_HOME = STATE_DIR / "scout-sessions"
+SESSIONS_JS = Path(__file__).resolve().parent / "scout-connect" / "sessions.mjs"
+
+
+def find_node():
+    import glob
+    cands = [ENV.get("NODE_BIN"), str(HOME / ".local/bin/node"), "/opt/homebrew/bin/node", "/usr/local/bin/node", str(HOME / ".volta/bin/node")]
+    cands += sorted(glob.glob(str(HOME / ".nvm/versions/node/*/bin/node")), reverse=True) + [shutil.which("node")]
+    for c in cands:
+        if not c or not os.path.exists(c):
+            continue
+        try:
+            v = subprocess.run([c, "-v"], capture_output=True, text=True, timeout=10).stdout.strip()
+            if int(v.lstrip("v").split(".")[0]) >= 18:
+                return c
+        except Exception:
+            continue
+    return None
+
+
+def start_sessions_sync(trigger, transcripts=False):
+    """Run the sync in its own process so the heartbeat keeps checking in every minute."""
+    with open(LOG, "a") as out:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "sessions", trigger] + (["--transcripts"] if transcripts else []), stdout=out, stderr=out,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def sessions_heartbeat(orders):
+    if not (orders or {}).get("on"):
+        return
+    st = load_state()
+    forced = orders.get("force_at") and orders["force_at"] != st.get("sessions_forced")
+    due = time.time() - st.get("sessions_at", 0) > float(orders.get("every_min") or 15) * 60
+    if not (forced or due):
+        return
+    if forced:
+        st["sessions_forced"] = orders["force_at"]
+    st["sessions_at"] = time.time(); save_state(st)
+    transcripts = bool(orders.get("transcripts"))
+    # The first sync after full transcripts are turned on sends every session's transcript, not just the changed ones.
+    backfill = transcripts and st.get("transcripts_backfilled_at") is None
+    start_sessions_sync("all" if backfill else "now" if forced else "loop", transcripts)
+
+
+def put_file(path, file, ctype="application/gzip"):
+    with open(file, "rb") as fh:
+        data = fh.read()
+    req = urllib.request.Request(ENV["SCOUT_URL"].rstrip("/") + path, data=data, method="PUT", headers={
+        "authorization": f"Bearer {ENV['SCOUT_TOKEN']}", "content-type": ctype, "user-agent": "a1-scout-agent"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def sync_sessions(trigger="loop", transcripts=False):
+    lock = open(STATE_DIR / "sessions.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("a session sync is already running"); return
+    host, t0 = host_id(), time.time()
+    run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + os.urandom(3).hex()
+    started = datetime.now(timezone.utc).isoformat()
+
+    def report(state, **kw):
+        try:
+            api("/api/sessions/run", "POST", {"run_id": run_id, "host": host, "started": started, "trigger": trigger, "state": state,
+                                             "duration_ms": int((time.time() - t0) * 1000), **kw})
+        except Exception as e:
+            log(f"sessions: couldn't report the run: {e}")
+        log(f"sessions {trigger}: {state} {json.dumps({k: v for k, v in kw.items() if k != 'skipped'})}")
+
+    node = find_node()
+    if not node:
+        return report("failed", note="Node 18 or newer isn't installed on this Mac (looked in ~/.local/bin, Homebrew, Volta and nvm; set NODE_BIN in scout.env)")
+    SESSIONS_HOME.mkdir(parents=True, exist_ok=True)
+    args = [node, str(SESSIONS_JS)] + (["--all"] if trigger == "all" else []) + (["--transcripts"] if transcripts else [])
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=900, env={**os.environ, "SCOUT_HOME": str(SESSIONS_HOME)})
+    except subprocess.TimeoutExpired:
+        return report("failed", note="reading the session logs took over 15 minutes")
+    if p.returncode:
+        return report("failed", note=(p.stderr.strip() or "the session reader failed")[-280:])
+    out = json.loads(p.stdout)
+    stored, parts = 0, out.get("bundles") or []
+    try:
+        for i, b in enumerate(parts):
+            stored += (api("/api/sessions/upload", "POST", {"host": host, "run_id": run_id, "part": i, "bundle": b}) or {}).get("stored", 0)
+    except Exception as e:
+        return report("failed", note=f"upload stopped: {e}"[:280], sessions=out.get("sessions", 0), stored=stored, files_scanned=out.get("files_scanned", 0))
+    # Full transcripts (only when turned on): one gzipped, credential-scrubbed file per session.
+    sent, skipped_t, t_bytes, redacted, t_err = 0, 0, 0, 0, None
+    for t in out.get("transcripts") or []:
+        if not t.get("path"):
+            skipped_t += 1; continue
+        try:
+            if not t_err:
+                q = urllib.parse.urlencode({"source": t["source"], "digest": t["digest"], "host": host, "bytes": t.get("bytes", 0), "redacted": t.get("redacted", 0)})
+                put_file(f"/api/sessions/transcript?{q}", t["path"])
+                sent += 1; t_bytes += t.get("gz_bytes", 0); redacted += t.get("redacted", 0)
+        except Exception as e:
+            t_err = f"transcript upload stopped after {sent}: {e}"[:280]
+        finally:
+            try: os.remove(t["path"])
+            except OSError: pass
+    if t_err:
+        return report("failed", note=t_err, sessions=out.get("sessions", 0), stored=stored, files_scanned=out.get("files_scanned", 0), transcripts=sent)
+    # The cursor only moves once the Worker has everything, so a failed upload is retried on the next loop.
+    cur_p = SESSIONS_HOME / "cursor.json"
+    try:
+        cur = json.loads(cur_p.read_text())
+    except Exception:
+        cur = {}
+    cur.update(out.get("seen") or {})
+    cur_p.write_text(json.dumps(cur)); os.chmod(cur_p, 0o600)
+    if transcripts and trigger == "all":
+        st = load_state(); st["transcripts_backfilled_at"] = time.time(); save_state(st)
+    report("done" if out.get("sessions") else "up_to_date", sessions=out.get("sessions", 0), stored=stored,
+           files_scanned=out.get("files_scanned", 0), skipped=out.get("skipped") or {}, parts=len(parts),
+           **({"transcripts": sent, "transcript_mb": round(t_bytes / 1e6, 1), "redacted": redacted, "transcripts_skipped": skipped_t} if transcripts else {}))
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "now"
+    if mode == "sessions":
+        STATE_DIR.mkdir(exist_ok=True)
+        rest = [a for a in sys.argv[2:] if not a.startswith("--")]
+        return sync_sessions(rest[0] if rest else "now", "--transcripts" in sys.argv)
     STATE_DIR.mkdir(exist_ok=True)
     if mode == "heartbeat":
         # Every minute (launchd on macOS, cron on Linux): tell the site whether the A1 is plugged in and whether a run is busy.
@@ -1787,6 +2191,10 @@ def main():
                                              "free_bytes": free_bytes() if present else None, "cap_gb": float(ENV["RUN_CAP_GB"]),
                                              "needs_license": sorted(needs_license()), "bar_check": bar_check,
                                              "licenses": licenses(), "hf_user": hf_user()})
+        try:
+            sessions_heartbeat((resp or {}).get("sessions"))
+        except Exception as e:
+            log(f"sessions heartbeat: {type(e).__name__}: {e}")
         dr = (resp or {}).get("drive_request")
         if dr and dr.get("state") == "pending":
             drive_request(dr, present, busy)
@@ -1803,6 +2211,9 @@ def main():
                 ok, err = start_mount_run()
                 log(f"run requested from the dashboard: {'started' if ok else 'failed ' + err[-160:]}")
                 api("/api/run-request/ack", "POST", {"state": "started" if ok else "failed", "note": None if ok else err[-200:]})
+        vd = (resp or {}).get("versions_delete")
+        if vd and vd.get("state") == "pending":
+            versions_delete(vd, present, busy)
         license_heartbeat(resp, present, busy)
         return
     lock = open(LOCK, "w")
@@ -1816,6 +2227,12 @@ def main():
         if not present:
             print("A1 not present"); return
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+        if len(sys.argv) > 2 and sys.argv[2] == "hybrid":
+            import hybrid_runner
+            return hybrid_runner.main(sys.argv[3:], sys.modules[__name__])
+        if len(sys.argv) > 2 and sys.argv[2] == "speed":
+            import speed_runner
+            return speed_runner.main(sys.argv[3:], sys.modules[__name__])
         import bench
         bench.main(sys.argv[2:], sys.modules[__name__]); return
     if mode == "status":
@@ -1828,7 +2245,8 @@ def main():
     if mode == "catalog":
         if not present:
             print("A1 not present"); return
-        c = build_catalog(); push_catalog(c); print(json.dumps({c_["id"]: len(c_["items"]) for c_ in c["categories"]})); return
+        c = build_catalog(full="--full" in sys.argv); log_read(c); push_catalog(c)
+        print(json.dumps({**{c_["id"]: len(c_["items"]) for c_ in c["categories"]}, "read": c["read"]})); return
     if mode == "mount":
         # launchd fires this on every volume mount; only act for the A1, and not twice in 10 minutes.
         if not present:
@@ -1837,6 +2255,8 @@ def main():
         if time.time() - st.get("last_mount_run", 0) < 600:
             return
         trigger = st.pop("next_trigger", None) or "mount"
+        # Stamp the start, not only a finished run: a run that fails still debounces the next mount.
+        st["last_mount_run"] = time.time()
         save_state(st)
         if trigger == "mount":
             time.sleep(5)  # let Spotlight and the filesystem settle after mount
