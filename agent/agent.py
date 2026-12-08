@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
-STATE_DIR = HOME / ".nvme-stash"
+STATE_DIR = Path(os.environ.get("SCOUT_STATE_DIR", str(HOME / ".nvme-stash")))
 ENV_FILE = STATE_DIR / "scout.env"
 LOG = STATE_DIR / "scout.log"
 STATE = STATE_DIR / "scout-state.json"
