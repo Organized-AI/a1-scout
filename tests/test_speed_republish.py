@@ -173,3 +173,9 @@ class SpeedRepublish(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AsciiLabels(unittest.TestCase):
+    def test_a_label_with_an_accented_letter_is_refused_like_the_worker_refuses_it(self):
+        self.assertIsNone(R.machine_label("m4 caf\u00e9"))
+        self.assertEqual(R.machine_label("m4 jordans-mac-mini via Tailnet from m1"), "m4_jordans-mac-mini_via_Tailnet_from_m1")

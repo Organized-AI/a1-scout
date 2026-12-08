@@ -20,12 +20,14 @@ import fcntl
 import glob
 import json
 import re
+import urllib.parse
 from pathlib import Path
 
 import speed_upload
 
-MACHINE = re.compile(r"^[\w.\-]{1,80}$")
-UID = re.compile(r"^[\w.\-]{1,128}$")
+# ASCII only: the Worker checks ids with a JavaScript \w, which matches no accented letters.
+MACHINE = re.compile(r"^[\w.\-]{1,80}$", re.ASCII)
+UID = re.compile(r"^[\w.\-]{1,128}$", re.ASCII)
 REQUIRED = ("uid", "machine", "model", "bank", "task_id", "target", "phase", "workload")
 PAGE = 200
 MAX_PAGES = 50
@@ -91,7 +93,7 @@ def stored_uids(api, machines):
     for machine in sorted(machines):
         before = None
         for _ in range(MAX_PAGES):
-            path = f"/api/bench/speed?machine={machine}&limit={PAGE}" + (f"&before={before}" if before else "")
+            path = f"/api/bench/speed?machine={urllib.parse.quote(machine)}&limit={PAGE}" + (f"&before={before}" if before else "")
             page = api(path)
             known.update(r.get("uid") for r in page.get("rows", []))
             if not page.get("has_more"):
