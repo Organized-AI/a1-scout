@@ -102,6 +102,8 @@
     if (row.ownedFits === false || row.ownedFits == null) return { kind: "unlock", text: "Runs today's stack; none of your Macs can" };
     if (row.noSpeed) return { kind: "unknown", text: "Fits; no speed estimate (Apple's bandwidth figure wasn't captured)" };
     const x = row.ratio;
+    // No speed figure for this workflow (e.g. asr: whisper reports no tok/s): unknown, not "slower" (null <= DOWN is true in JS).
+    if (!Number.isFinite(x) || x <= 0) return { kind: "unknown", text: "Fits; no speed measured for this workflow yet" };
     if (x >= UP) return { kind: "faster", text: `${x.toFixed(1)}× faster than your ${row.ownedLabel}`, x };
     if (x <= DOWN) return { kind: "slower", text: `${(1 / x).toFixed(1)}× slower than your ${row.ownedLabel}`, x };
     return { kind: "same", text: `About the same as your ${row.ownedLabel}`, x };
