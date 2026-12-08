@@ -50,6 +50,37 @@ The bench picks the model; you don't have to. With no `--model`:
 - Machine id matches the Lab's (`m1`, `m4`, `m6`, `m5p`) when the chip and memory match; `BENCH_MACHINE` overrides.
 - Verify: `test_bench.Agent` with a fake runner, fake api, fake mount and a held lock.
 
+### P2b · llama.cpp runtime (`--runtime llama_cpp`, `agent/llama_server.py`)
+GGUF twins of the MLX models, on the Macs and on the Pi 5 (`pi5-16gb`), so the two runtimes compare on the same banks.
+- B16 · Build: `agent/build-llama-server.sh` copies `stash/code/llama.cpp-systemone` (skipping `._*`) to
+  `~/.nvme-stash/build/`, builds `llama-server` there with every network option off (no prebuilt UI, OpenSSL, llguidance,
+  KleidiAI; macOS also under a no-network `sandbox-exec`), Metal on macOS, CPU (`GGML_NATIVE`) on Linux, installs it to
+  `~/.nvme-stash/bin/llama-server`. Commit, flags and sha256 go to `stash/manifests/llama-server-build-<machine>.json`,
+  the bench's only write on the A1. The systemone copy serves both `/v1/chat/completions` and `POST /v1/systemone`.
+- B17 · Runtime choice: `--runtime mlx|llama_cpp`, else `BENCH_RUNTIME`, else `mlx` on macOS and `llama_cpp` on Linux.
+  `--model PATH` on a folder holding `.gguf` files runs on llama.cpp whatever the runtime says.
+- B18 · Discovery (`discover_gguf`): entries of the newest `stash/manifests/gguf-bench-twins-*.json` (or `BENCH_GGUF_MAP`)
+  whose `status` is `ok`, `skipped` or `on drive` (never `queued`), that list the suite, whose folder is inside the stash.
+  Decision suites take only `llama.cpp-systemone` entries, chat suites only plain `llama.cpp` ones. Same fit rule as MLX
+  (1.2 x size ≤ 75% of RAM), sized by the GGUF the server loads (the map's `files`, else the largest `.gguf`) plus its
+  `mmproj`. A missing or half-written map reads as empty.
+- B19 · Text runner: `bench_runner.py --runtime llama_cpp [--gguf FILE]` starts `llama-server -m <gguf>` (`--mmproj`
+  when the folder has a projector) on a free 127.0.0.1 port with `--offline`, waits for `/health`, streams each task
+  through `/v1/chat/completions` with the same prompt and `max_tokens`, temperature 0, `enable_thinking: false`. Events
+  as on MLX: `loaded {load_s, runtime: "llama_cpp"}`, `result {ttft_ms, tok_s, latency_ms}` (tok_s is the server's
+  decode rate, `timings.predicted_per_second`).
+- B20 · Decision runner: `decision_runner.py --kind systemone` serves Clef-Flash / Kev GGUFs and sends the clef/kev
+  request body (`{"state", "questions"}`) to `POST /v1/systemone`; the answers (`noul`, `probabilities`) score unchanged.
+  Runtime `llama_cpp_systemone`.
+- B21 · The server always stops: on normal exit and SIGTERM (handler -> `finally`), and on SIGKILL of the runner (bench's
+  timeout) through a watchdog process that kills the server's process group when the runner disappears.
+- B22 · `asr` is skipped on llama_cpp with a log line: whisper.cpp weights are stashed (`models/ggml/whisper.cpp`), its
+  source is not.
+- B23 · Rows carry `runtime` and `model_path` (a load failure is filed under the planned runtime), so a GGUF folder and
+  its MLX twin are separate leaderboard rows. `peak_rss` includes llama-server (the runner waits on it).
+- Verify: `tests/test_bench_llama.py` (map, discovery, runtime choice, SSE parsing, both runners against
+  `tests/fakes/fake_llama_server.py`, server cleanup on SIGKILL/SIGTERM, `agent.py bench` with the fake runner).
+
 ### P3 · Worker
 - `bench_runs` (D1): one row per model x suite x machine run. `bench_votes` (D1): battle log for rebuilding Elo.
 - B8 · `POST /api/bench/runs`: auth, unknown suite 400, non-finite metrics dropped, results capped (200 tasks, 2 KB output each).

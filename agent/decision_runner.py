@@ -8,6 +8,9 @@ Families:
   kev      Jared Palmer's Kev adapters (head.pt + adapter). The Qwen3.5 base is read from the stash, never the network.
            Venv: ~/.nvme-stash/venvs/kev, code from /Volumes/A1/stash/code/kev
   kev-mlx  A Kev checkpoint already merged and quantized for MLX (config.json + model.safetensors + head.pt)
+  systemone  A decision GGUF (Clef-Flash-GGUF, Kev-*-GGUF) served by llama-server built from the stash's llama.cpp-systemone
+           copy, asked through its POST /v1/systemone with the same {"state", "questions"} body. No venv: any Python.
+           --gguf FILE picks the file when the folder holds several. The server is stopped however the runner exits.
 tok_s in each result carries questions per second, ttft_ms the time for the whole request (one change, all its questions).
 bench.py scores the answers; this file only runs them.
 """
@@ -94,7 +97,23 @@ def load_kev_mlx(path):
     return "kev-mlx", _kev_answer(_local_checkpoint(C, path), tok, model, "mps")
 
 
-LOADERS = {"clef": load_clef, "kev": load_kev, "kev-mlx": load_kev_mlx}
+CLEANUP = []
+
+
+def load_systemone(path, gguf_names=None):
+    """llama-server (systemone build) on the folder's decision GGUF. The request body is the one the clef and kev loaders
+    get; the server answers {"answers": {qid: {"type", "noul" | "probabilities", ...}}, "usage"}, the shape bench.py scores."""
+    import llama_server as L
+    gguf, _ = L.gguf_files(path, gguf_names)        # decision models here are text only: no projector
+    if not gguf:
+        raise RuntimeError(f"no .gguf in {path}")
+    srv = L.LlamaServer(gguf, decision=True)
+    CLEANUP.append(srv.stop)
+    srv.start(on_spawn=lambda pid: emit(event="server", pid=pid))
+    return "llama_cpp_systemone", srv.systemone
+
+
+LOADERS = {"clef": load_clef, "kev": load_kev, "kev-mlx": load_kev_mlx, "systemone": load_systemone}
 
 
 def peak():
@@ -109,11 +128,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--kind", choices=sorted(LOADERS), required=True)
+    ap.add_argument("--gguf", action="append", help="systemone: the model file(s) in the folder to load; repeatable")
     a = ap.parse_args()
     tasks = json.load(sys.stdin)["tasks"]
+    if a.kind == "systemone":
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # so the finally below stops llama-server
+    try:
+        return run(a, tasks)
+    finally:
+        for stop in CLEANUP:
+            stop()
+
+
+def run(a, tasks):
     t0 = time.perf_counter()
     try:
-        runtime, answer = LOADERS[a.kind](a.model)
+        runtime, answer = load_systemone(a.model, a.gguf) if a.kind == "systemone" else LOADERS[a.kind](a.model)
     except Exception as e:
         emit(event="error", error=f"load failed: {type(e).__name__}: {e}"[:500])
         return 3
