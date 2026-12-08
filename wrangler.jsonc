@@ -40,5 +40,6 @@
     // Docs waitlist: the survey after sign-up is this Typeform (hidden fields waitlist_id, email, name, company).
     "TYPEFORM_FORM_ID": "IrpS5S9p"
   },
-  "observability": { "enabled": true }
+  // Workers Logs and traces (tracing added with the one-trunk release; no request bodies or tokens are logged by src/).
+  "observability": { "enabled": true, "logs": { "enabled": true }, "traces": { "enabled": true } }
 }
