@@ -165,6 +165,9 @@
   }
   // The context a model can actually be asked to hold: the p95 per-turn context, capped at the model's own window
   // (max_position_embeddings from its config, as the agent's drive catalog records it) when that is known.
+  // Suites whose model never holds a coding-session context: speech (asr transcribes audio; whisper's text context is a
+  // few hundred tokens) and the short-prompt routers/classifiers. They are judged on model memory only.
+  const CONTEXT_FREE_SUITES = Object.freeze(["asr", "gtm-gate", "skill-select", "stape-select"]);
   function contextTokensFor(p95Tokens, modelWindow) {
     if (p95Tokens == null) return null;
     const w = Number(modelWindow);
@@ -179,6 +182,6 @@
   root.ConsiderCore = Object.freeze({
     chipName, bandwidthFor, machineId, bandwidthForMachine, LAB_SPECS,
     USABLE, budgetBytes, fitsBytes, scaleTokS, UP, DOWN, kindOfRatio,
-    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits, perTurnTokens, contextTokensFor,
+    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits, perTurnTokens, contextTokensFor, CONTEXT_FREE_SUITES,
   });
 })(typeof window !== "undefined" ? window : globalThis);

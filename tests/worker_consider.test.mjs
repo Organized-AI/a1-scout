@@ -186,3 +186,16 @@ test("an answer cached before the per-turn fix (no context.basis) is recomputed,
   assert.match(again.context.basis, /per turn/);
   assert.equal((await consider(env, body).then(r => r.json())).cached, true);
 });
+
+test("a router suite is judged on model memory only, whatever the session context", async () => {
+  const env = await seeded([run("m4", "clef-flash-8bit", { suite: "gtm-gate", peak_rss: 3 * GiB, tok_s: 60 })]);
+  await req(env, "/api/bench/best", "POST", { suite: "gtm-gate", machine: "m4", model: "clef-flash-8bit", model_path: "models/mlx/clef-flash-8bit", score: 0.9, tok_s: 60, peak_rss: 3 * GiB });
+  await withSessions(env, Array.from({ length: 40 }, () => [33_000_000, 100]));  // 330k per turn, as in production
+  const out = await consider(env, { machine: { chip: "M4", variant: "Pro", memory_gb: 48 } }).then(r => r.json());
+  const gate = out.suites.find(s => s.suite === "gtm-gate");
+  assert.equal(gate.context.fits, true, JSON.stringify(gate.context));
+  assert.equal(gate.context.tokens, 0);
+  assert.match(gate.context.skipped, /no session context/);
+  const rag = out.suites.find(s => s.suite === "rag-notes");
+  assert.ok(rag.context.tokens > 0);                                               // chat/agent suites still checked
+});

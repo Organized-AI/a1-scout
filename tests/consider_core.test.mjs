@@ -101,3 +101,7 @@ test("the context a model is asked to hold is capped at its own window when that
   assert.equal(C.contextTokensFor(20_000, 0), 20_000);
   assert.equal(C.contextTokensFor(null, 32_768), null);
 });
+
+test("speech and router suites carry no session context", () => {
+  assert.deepEqual(Array.from(C.CONTEXT_FREE_SUITES), ["asr", "gtm-gate", "skill-select", "stape-select"]);
+});

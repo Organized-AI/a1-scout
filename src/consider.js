@@ -139,8 +139,11 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
     // Memory need: the largest footprint measured for this model on any owned Mac, so a fit is never judged on the friendliest run.
     const peaks = ownedIds.map(mid => runOf(suite, mid, model)?.peak_rss).filter(Number.isFinite);
     const peak = peaks.length ? Math.max(...peaks) : null;
-    const ctxTokens = CORE.contextTokensFor(p95Tokens, windows[model]);
-    const ctx = peak != null ? { ...CORE.contextFits(peak, spec.memory_gb, ctxTokens), tokens: ctxTokens, model_window: windows[model] ?? null } : { fits: false };
+    // asr and the routers never hold a session context: memory for the model only (CONTEXT_FREE_SUITES).
+    const noContext = CORE.CONTEXT_FREE_SUITES.includes(suite);
+    const ctxTokens = noContext ? 0 : CORE.contextTokensFor(p95Tokens, windows[model]);
+    const ctx = peak == null ? { fits: false }
+      : { ...CORE.contextFits(peak, spec.memory_gb, ctxTokens), tokens: ctxTokens, model_window: windows[model] ?? null, ...(noContext ? { skipped: "no session context for this suite" } : {}) };
     const candFits = peak != null && CORE.fitsBytes(peak, spec.memory_gb) && ctx.fits;
     // Speed: the same model's measured tok/s on the benched Mac nearest in generation, scaled by bandwidth.
     const base = runs.filter(r => r.suite === suite && r.model === model && r.tok_s && CORE.bandwidthForMachine(r.machine).gbs)
@@ -196,7 +199,7 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
       ? "Each speed is a measured tok/s for the same model on the nearest benched Mac, scaled by Apple's memory-bandwidth ratio. Nothing has run on this Mac."
       : `No Apple bandwidth for this Mac (${cand.bw.why}): fit and memory only, no speed estimate.`,
     owned: ownedIds,
-    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per turn over the last 90 days of your sessions, capped at each model's context window",
+    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per turn over the last 90 days of your sessions, capped at each model's context window; asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
       kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
     bank_hash: bankHash,
   };
