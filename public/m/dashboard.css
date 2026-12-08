@@ -1,0 +1,46 @@
+[hidden]{display:none!important}
+#phone-nav,.phone-chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+#phone-nav button,.phone-chips button,#phone-panel button{min-height:44px;min-width:44px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--chip);color:var(--ink);font:inherit;cursor:pointer}
+#phone-nav button[aria-pressed=true],.phone-chips button[aria-pressed=true]{background:var(--brand);color:var(--on-brand)}
+#phone-panel h3{font:600 16px/1.4 "IBM Plex Mono",monospace;margin:0;overflow-wrap:anywhere}
+#phone-panel p{overflow-wrap:anywhere}
+#phone-panel input,#phone-panel select,#phone-panel textarea{width:100%;min-height:44px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);font:16px/1.4 inherit;margin:6px 0 12px}
+#phone-panel textarea{min-height:120px}
+.phone-link{display:inline-flex;align-items:center;min-height:44px;color:var(--accent);overflow-wrap:anywhere}
+#phone-panel pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.iconbtn{width:44px;height:44px}
+#phone-panel,.card,.kv{min-width:0}
+#phone-panel summary{min-height:44px;cursor:pointer;padding:10px 0;overflow-wrap:anywhere}
+#phone-panel .phone-answer{display:block;width:100%;text-align:left;margin:8px 0}
+#phone-panel section{min-width:0}
+#phone-panel pre{max-width:100%}
+#phone-panel label{display:block}
+#phone-panel button[aria-pressed=true]{background:var(--brand);color:var(--on-brand)}
+#phone-panel select{appearance:none;height:48px}
+.foot{flex-wrap:wrap;gap:8px}
+.foot a{display:inline-flex;align-items:center;min-height:44px}
+/* Speed Lab: one Mac per card, prompt sizes down the card. Nothing here is wider than the card. */
+.sl-card h3{font-size:18px}
+.sl-model{font:500 14px "IBM Plex Mono",monospace;margin:8px 0 0;overflow-wrap:anywhere}
+.sl-card .phone-chips{margin:10px 0 0}
+.sl-size{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+.sl-size h4{font:600 13px "IBM Plex Mono",monospace;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 8px}
+.sl-size dl{margin:0;display:grid;gap:10px}
+.sl-metric{display:grid;grid-template-columns:88px minmax(0,1fr) minmax(0,1fr);gap:4px 10px;align-items:baseline}
+.sl-metric dt{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.sl-metric dd{margin:0;min-width:0;font:400 13px "IBM Plex Sans",system-ui,sans-serif;color:var(--mute);overflow-wrap:anywhere}
+.sl-val b{font:600 16px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;color:var(--ink)}
+.sl-est small{font-size:12px}
+.sl-est b{font:600 14px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;color:var(--accent)}
+.sl-bar{grid-column:1/-1;height:6px;border-radius:3px;background:var(--chip);overflow:hidden}
+.sl-bar i{display:block;height:100%;background:var(--brand);border-radius:3px}
+.sl-notes{font-size:12.5px;line-height:1.45;color:var(--mute);margin:10px 0 0}
+.sl-problem{color:var(--warn);font-size:14px;margin:4px 0 0;overflow-wrap:anywhere}
+.sl-compare{border-top:1px solid var(--line);margin-top:14px}
+.sl-compare summary{font:600 14px "IBM Plex Mono",monospace;display:flex;align-items:center}
+.sl-pairs{gap:6px!important}
+.sl-pair{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) minmax(0,1fr);gap:8px;align-items:baseline}
+.sl-pair dt{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.sl-pair dd{margin:0;font:500 14px "IBM Plex Mono",monospace;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.sl-heads dd{font:500 12px "IBM Plex Mono",monospace;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+#phone-panel code{font:13px "IBM Plex Mono",monospace;overflow-wrap:anywhere}
