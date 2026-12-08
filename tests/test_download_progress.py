@@ -106,6 +106,21 @@ class GoneFromTheHub(unittest.TestCase):
         self.assertFalse(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (200, b"{}")))   # gated repos still answer
         self.assertFalse(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (0, b"")))       # offline is not proof
 
+    def test_a_refused_token_is_not_proof_a_repo_is_gone(self):
+        """A revoked or expired HF token makes every repo answer 401: no pick may be retired on that."""
+        orig = A.hf_headers
+        hub = lambda whoami: (lambda u, m: (whoami, b"") if u.endswith("/api/whoami-v2") else (401, b""))
+        try:
+            A.hf_headers = lambda: {"user-agent": "a1-scout-agent", "authorization": "Bearer hf_expired"}
+            self.assertFalse(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(401)))    # token refused
+            self.assertFalse(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(0)))      # Hub unreachable
+            self.assertTrue(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(200)))     # token fine, repo 401
+            A.hf_headers = lambda: {"user-agent": "a1-scout-agent"}
+            self.assertTrue(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(401)))     # no token: 401 is the Hub's answer
+            self.assertFalse(A.gone_from_hub("", "nvidia/x", "dataset", http=hub(200)))           # no error text, nothing to retire
+        finally:
+            A.hf_headers = orig
+
     def test_retiring_skips_the_pick(self):
         calls, orig = [], A.api
         A.api = lambda path, method="GET", body=None, raw=False: calls.append((path, method, body)) or {"ok": True}

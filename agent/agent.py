@@ -1065,6 +1065,23 @@ def hub_gone(repo, kind="model", http=None):
     return st in (401, 404)
 
 
+def hf_token_ok(http=None):
+    """Can a 401 from the Hub be believed? With no token configured, yes (the Hub answers 401 for a removed or private
+    repo). With a token, only when the Hub still accepts it (whoami 200): a revoked or expired token turns every request
+    into 401 "Invalid username or password", which must not read as every approved repo being gone."""
+    if "authorization" not in hf_headers():
+        return True
+    st, _ = (http or _hf_http)(f"{HF_SITE}/api/whoami-v2", "GET")
+    return st == 200
+
+
+def gone_from_hub(said, repo, kind="model", http=None):
+    """True only when a failed download's output says not found, it isn't a license gate, the Hub answers 401/404 for
+    the repo, and this Mac's token (if any) is still valid. Only then is the pick retired."""
+    return bool(said and GONE_RE.search(said) and not LICENSE_RE.search(said)
+                and hub_gone(repo, kind, http=http) and hf_token_ok(http=http))
+
+
 def retire_pick(p):
     """Skip a pick whose repo is gone, so it stops failing on every run and stops counting toward the queue."""
     try:
@@ -1464,7 +1481,7 @@ def fetch_approved(spent=0):
                 log(f"  hf download failed: {(r.stderr or r.stdout)[-400:]}")
         if not ok:
             said = (r.stderr or "") + (r.stdout or "") if p["kind"] not in ("paper", "code") else ""
-            if said and GONE_RE.search(said) and not LICENSE_RE.search(said) and hub_gone(p["repo"], p["kind"]):
+            if gone_from_hub(said, p["repo"], p["kind"]):
                 skipped = retire_pick(p)
                 log(f"  {p['repo']} is no longer on Hugging Face (removed, renamed or made private)" + ("; pick skipped" if skipped else ""))
                 waiting.append((p["repo"], "no longer on Hugging Face (removed, renamed or made private); skipped, nothing to download"
