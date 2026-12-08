@@ -2152,6 +2152,12 @@ def main():
         rest = [a for a in sys.argv[2:] if not a.startswith("--")]
         return sync_sessions(rest[0] if rest else "now", "--transcripts" in sys.argv)
     STATE_DIR.mkdir(exist_ok=True)
+    if mode == "speed-republish":
+        # Saved Speed Lab rows only: nothing is measured, so this needs neither the A1 nor a model. Rows the Worker
+        # already stores are skipped by uid (agent/speed_republish.py).
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import speed_republish
+        return speed_republish.main(sys.argv[2:], sys.modules[__name__])
     if mode == "heartbeat":
         # Every minute (launchd on macOS, cron on Linux): tell the site whether the A1 is plugged in and whether a run is busy.
         present = a1_present()
