@@ -97,13 +97,13 @@ async function workSessions(env) {
 async function modelWindows(env, kvGet) {
   try {
     const cat = await kvGet(env, "catalog");
-    const out = {};
+    const out = Object.create(null);
     for (const c of cat?.categories || []) for (const it of c.items || []) {
       const w = Number(it?.meta?.context_tokens);
       if (it?.name && Number.isFinite(w) && w > 0) out[it.name] = Math.max(out[it.name] || 0, w);
     }
     return out;
-  } catch { return {}; }
+  } catch { return Object.create(null); }
 }
 
 // Ownership: the Macs with A1 Bench runs, or the Lab's default pair. Only Macs with a known bandwidth can be scaled to.
@@ -118,7 +118,7 @@ const genOf = id => Number((String(id).match(/^m(\d+)/) || [])[1]) || 0;
 const labelOf = id => (CORE.LAB_SPECS[id] ? `${CORE.LAB_SPECS[id].chip} ${CORE.LAB_SPECS[id].memory_gb}GB` : id);
 
 // Build the answer. Pure apart from the inputs: runs, best picks (bench_best), sessions and the request.
-export function considerResult({ spec, suites, owned }, { runs, best, sessions, bankHash, machineId, windows = {} }) {
+export function considerResult({ spec, suites, owned }, { runs, best, sessions, bankHash, machineId, windows = Object.create(null) }) {
   const cand = { id: machineId, memory_gb: spec.memory_gb, bw: CORE.bandwidthFor(spec) };
   const candLabel = `${CORE.chipName(spec.chip, spec.variant)} ${spec.memory_gb}GB`;
   const ownedIds = ownedMacs(runs, owned);
@@ -199,7 +199,7 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
       ? "Each speed is a measured tok/s for the same model on the nearest benched Mac, scaled by Apple's memory-bandwidth ratio. Nothing has run on this Mac."
       : `No Apple bandwidth for this Mac (${cand.bw.why}): fit and memory only, no speed estimate.`,
     owned: ownedIds,
-    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per turn over the last 90 days of your sessions, capped at each model's context window; asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
+    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per prompt (a session's input over its prompts) in the last 90 days of your sessions, capped at each model's context window (most chat suites are judged at the full window); asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
       kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
     bank_hash: bankHash,
   };

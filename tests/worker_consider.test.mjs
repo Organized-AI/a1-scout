@@ -154,7 +154,7 @@ test("long coding sessions are sized per turn: an M4 Pro 48GB fits instead of ne
   await withSessions(env, Array.from({ length: 40 }, () => [2_000_000, 100]));   // 20k tokens per turn
   const out = await consider(env, { machine: { chip: "M4", variant: "Pro", memory_gb: 48 } }).then(r => r.json());
   assert.equal(out.context.p95_tokens, 20_000);
-  assert.match(out.context.basis, /per turn/);
+  assert.match(out.context.basis, /per prompt/);
   const rag = out.suites.find(s => s.suite === "rag-notes");
   assert.equal(rag.context.fits, true, JSON.stringify(rag.context));
   assert.notEqual(out.fit, "doesnt_fit");
@@ -183,7 +183,7 @@ test("an answer cached before the per-turn fix (no context.basis) is recomputed,
   await env.BENCH.put(key, JSON.stringify(stale), { expirationTtl: 86400 });
   const again = await consider(env, body).then(r => r.json());
   assert.equal(again.cached, false);
-  assert.match(again.context.basis, /per turn/);
+  assert.match(again.context.basis, /per prompt/);
   assert.equal((await consider(env, body).then(r => r.json())).cached, true);
 });
 
