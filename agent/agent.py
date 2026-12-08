@@ -719,6 +719,7 @@ def activity(force=False, **kw):
 MANY_FILES = 2000       # from here on a repo is tracked by hf's own file counter, not by measuring the drive
 PROGRESS = STATE_DIR / "scout-progress.json"   # the running download's latest numbers, for the heartbeat to read
 FETCH_RE = re.compile(r"Fetching (\d+) files:[^\r\n]*?(\d+)/(\d+)")
+FETCH_OPEN_RE = re.compile(r"Fetching \.\.\. files:\s*(\d+)it")   # big repos: hf lists the tree as it goes, so no total
 
 
 def files_size(p: Path, budget_s=None):
@@ -755,11 +756,28 @@ def disk_size(p: Path, budget_s=None):
 
 
 def fetch_progress(text):
-    """(files done, files in all) from the last "Fetching N files: ... done/N" line `hf download` printed, or None."""
-    m = None
+    """(files done, files in all or None) from the last "Fetching ..." line `hf download` printed, or None.
+    Small repos print "Fetching 10 files: ... 3/10"; repos too big for the Hub to count print "Fetching ... files: 812it"."""
+    m = o = None
     for m in FETCH_RE.finditer(text):
         pass
-    return (int(m.group(2)), int(m.group(3))) if m and int(m.group(3)) else None
+    for o in FETCH_OPEN_RE.finditer(text):
+        pass
+    if m and int(m.group(3)) and (not o or m.start() > o.start()):
+        return int(m.group(2)), int(m.group(3))
+    return (int(o.group(1)), None) if o else None
+
+
+def repo_file_count(args):
+    """How many files the `hf download` command in args will fetch, counted from the Hub's file list (None if unknown)."""
+    try:
+        a = args[args.index("download") + 1:]
+        opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
+        inc = [a[i + 1] for i, v in enumerate(a[:-1]) if v == "--include"]
+        files = hub_tree(opt("--repo-type", "model"), a[0], opt("--revision", "main"))
+        return sum(1 for f in files if not inc or any(fnmatch.fnmatch(f, g) for g in inc)) or None
+    except Exception:
+        return None
 
 
 def save_progress(cur):
@@ -778,7 +796,42 @@ def last_progress(repo, max_age_s=120):
         return None
 
 
-def hf_download(args, dest: Path, total: int):
+TRANSIENT_RE = re.compile(r"ReadTimeout|ConnectTimeout|ConnectError|RemoteProtocolError|ConnectionError|Connection reset|"
+                          r"Temporary failure in name resolution|50[234] (?:Server Error|Bad Gateway|Service Unavailable)|IncompleteRead", re.I)
+HF_TRIES = 4            # one dropped connection must not end a 100,000-file download; hf resumes where it stopped
+RATE_RE = re.compile(r"429 Client Error|Too Many Requests|rate limit", re.I)
+RATE_TRIES = 12         # Hugging Face counts requests in 5-minute windows; without a login a big repo hits the cap repeatedly
+RATE_PAUSE_S = 330
+
+
+def hf_download(args, dest: Path, total: int, count_files=repo_file_count, once=None, pause=30, rate_pause=RATE_PAUSE_S):
+    """hf_download_once, tried again when it dies of a network hiccup (up to HF_TRIES) or of Hugging Face's rate
+    limit (up to RATE_TRIES, after waiting out the 5-minute window). Each try resumes the last."""
+    once = once or hf_download_once
+    net = rate = 0
+    while True:
+        r = once(args, dest, total, count_files)
+        said = (r.stderr or "") + (r.stdout or "")
+        if r.returncode == 0 or LICENSE_RE.search(said) or (GONE_RE.search(said) and not RATE_RE.search(said)):
+            return r
+        if RATE_RE.search(said):
+            rate += 1
+            if rate >= RATE_TRIES:
+                return r
+            log(f"  Hugging Face rate limit (not logged in: `hf auth login` raises it); waiting {rate_pause // 60} min, then resuming, try {rate + 1} of {RATE_TRIES}")
+            activity(force=True, current={**(ACT.get("current") or {}), "rate": 0, "eta_s": None, "note": "waiting out Hugging Face's rate limit"})
+            time.sleep(rate_pause)
+        elif TRANSIENT_RE.search(said):
+            net += 1
+            if net >= HF_TRIES:
+                return r
+            log(f"  hf download hit a network error ({TRANSIENT_RE.search(said).group(0)}); resuming, try {net + 1} of {HF_TRIES}")
+            time.sleep(pause)
+        else:
+            return r
+
+
+def hf_download_once(args, dest: Path, total: int, count_files=repo_file_count):
     """Run `hf download` and report progress, speed and time left while it runs.
 
     Progress comes from hf's own "Fetching N files" counter, which costs nothing. The drive is only measured for
@@ -786,18 +839,28 @@ def hf_download(args, dest: Path, total: int):
     dataset of 100,000+ small files, walking the folder every 15 s took longer than 15 s, so the walk ran
     non-stop against the download on the same USB drive and the numbers it produced were stale or wrong."""
     e = dict(os.environ, PATH=PATH_EXTRA + ":" + os.environ.get("PATH", ""))
+    e.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")   # hf's default is 10 s per read; one slow response ended a two-hour download
+    e.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
     out, err, files, stop = [], [""], [None], threading.Event()
+
+    counted = []                                # the repo's file count, once looked up for a repo hf could not count
 
     def read_err():
         for chunk in iter(lambda: os.read(proc.stderr.fileno(), 65536), b""):
             err[0] = (err[0] + chunk.decode("utf-8", "replace"))[-8000:]
-            files[0] = fetch_progress(err[0]) or files[0]
+            got = fetch_progress(err[0])
+            if got and got[1] is None:
+                if not counted:
+                    counted.append(None)
+                    threading.Thread(target=lambda: counted.__setitem__(0, count_files(args)), daemon=True).start()
+                got = (got[0], max(counted[0], got[0])) if counted[0] else got
+            files[0] = got or files[0]
 
     def read_out():
         out.append(proc.stdout.read().decode("utf-8", "replace"))
 
-    many = lambda: bool(files[0]) and files[0][1] >= MANY_FILES
+    many = lambda: bool(files[0]) and (files[0][1] or 0) >= MANY_FILES
     disk = []                                   # (time, bytes) measured on the drive
 
     def sampler():
@@ -819,7 +882,7 @@ def hf_download(args, dest: Path, total: int):
                 proc.wait(timeout=15)
                 break
             except subprocess.TimeoutExpired:
-                extra = {"done_files": files[0][0], "total_files": files[0][1]} if files[0] else {}
+                extra = {"done_files": files[0][0], **({"total_files": files[0][1]} if files[0][1] else {})} if files[0] else {}
                 if many():
                     est.append((time.time(), total * files[0][0] / files[0][1])); del est[:-8]
                     samples = est
@@ -879,6 +942,25 @@ def hub_access(repo, kind="model", http=None):
         return "unknown"
     st, _ = http(f"{hub_url(repo, kind)}/resolve/main/{urllib.parse.quote(probe[0])}", "HEAD")
     return "granted" if st in (200, 302, 307) else "blocked" if st in (401, 403) else "unknown"
+
+
+GONE_RE = re.compile(r"not found|RepositoryNotFound|404 Client Error|Invalid username or password", re.I)
+
+
+def hub_gone(repo, kind="model", http=None):
+    """True when Hugging Face no longer serves this repo to anyone: its page answers 401 or 404 (removed, renamed
+    or made private). A gated repo still shows its page, so it is not "gone"; no answer at all is not proof either."""
+    st, _ = (http or _hf_http)(f"{HF_SITE}/api/{kind}s/{repo}", "GET")
+    return st in (401, 404)
+
+
+def retire_pick(p):
+    """Skip a pick whose repo is gone, so it stops failing on every run and stops counting toward the queue."""
+    try:
+        api("/api/picks/status", "POST", {"id": p.get("id") or f"{p['kind']}:{p['repo']}", "status": "skipped"})
+        return True
+    except Exception:
+        return False
 
 
 def licenses():
@@ -1270,6 +1352,13 @@ def fetch_approved(spent=0):
             if not ok:
                 log(f"  hf download failed: {(r.stderr or r.stdout)[-400:]}")
         if not ok:
+            said = (r.stderr or "") + (r.stdout or "") if p["kind"] not in ("paper", "code") else ""
+            if said and GONE_RE.search(said) and not LICENSE_RE.search(said) and hub_gone(p["repo"], p["kind"]):
+                skipped = retire_pick(p)
+                log(f"  {p['repo']} is no longer on Hugging Face (removed, renamed or made private)" + ("; pick skipped" if skipped else ""))
+                waiting.append((p["repo"], "no longer on Hugging Face (removed, renamed or made private); skipped, nothing to download"
+                                if skipped else "no longer on Hugging Face (removed, renamed or made private)"))
+                continue
             refused = p["kind"] not in ("paper", "code") and LICENSE_RE.search((r.stderr or "") + (r.stdout or ""))
             waiting.append((p["repo"], f"needs license: accept the terms at https://huggingface.co/{p['repo']}, then it downloads next mount"
                             if refused else "download failed; retries next mount"))
