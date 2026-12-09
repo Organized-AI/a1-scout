@@ -71,9 +71,9 @@ class LogParsing(unittest.TestCase):
 
 
 class Queue(unittest.TestCase):
-    PICKS = [{"repo": "google/gemma-2-2b", "kind": "model", "size_bytes": 10.48e9},
-             {"repo": "org/small-model", "kind": "model", "size_bytes": 2e9},
-             {"repo": "meta-llama/Llama-Prompt-Guard-2-86M", "kind": "model", "size_bytes": 1.13e9}]
+    PICKS = [{"repo": "google/gemma-2-2b", "kind": "model", "size_bytes": 10.48e9, "sec_grade": "A", "sha": "a" * 40, "sec_report": '{"revision": "' + "a" * 40 + '"}'},
+             {"repo": "org/small-model", "kind": "model", "size_bytes": 2e9, "sec_grade": "A", "sha": "a" * 40, "sec_report": '{"revision": "' + "a" * 40 + '"}'},
+             {"repo": "meta-llama/Llama-Prompt-Guard-2-86M", "kind": "model", "size_bytes": 1.13e9, "sec_grade": "A", "sha": "a" * 40, "sec_report": '{"revision": "' + "a" * 40 + '"}'}]
 
     def test_needs_license_is_listed_not_counted(self):
         q = {x["repo"]: x["when"] for x in A.plan_queue(self.PICKS, 0, 60e9, blocked=GATED)}
