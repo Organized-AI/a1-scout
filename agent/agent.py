@@ -1303,6 +1303,36 @@ def needs_license(lines=None):
     return blocked
 
 
+def graded_revision(pick):
+    """The commit the stored grade was given for (sec_report.revision), lower-cased, or None."""
+    rep = pick.get("sec_report")
+    if isinstance(rep, str):
+        try:
+            rep = json.loads(rep)
+        except ValueError:
+            return None
+    rev = rep.get("revision") if isinstance(rep, dict) else None
+    return rev.lower() if isinstance(rev, str) and re.fullmatch(r"[0-9a-fA-F]{40}", rev) else None
+
+
+def security_clear(pick):
+    """Only models and datasets graded A/B for the exact revision the download pins may pass to a download command.
+    Checked here as well as on the Worker, so a stale grade (the repo moved after it was graded) never downloads."""
+    if pick.get("kind") not in ("model", "dataset"):
+        return True
+    if pick.get("sec_grade") not in ("A", "B"):
+        return False
+    rev = graded_revision(pick)
+    return rev is not None and rev == str(pick.get("sha") or "").lower()
+
+
+def security_hold_reason(pick):
+    grade = pick.get("sec_grade") or "unscanned"
+    if grade in ("A", "B"):
+        return f"security grade {grade} is for another revision; waiting for a new grade"
+    return f"security grade {grade}; review required"
+
+
 def plan_queue(picks, spent, cap, blocked=None):
     """Mirror fetch_approved's ordering and cap so the site can show what downloads now and what waits.
     Picks that need a license accepted on the Hub are listed as such and don't count toward the run's total."""
@@ -1310,6 +1340,9 @@ def plan_queue(picks, spent, cap, blocked=None):
     q, s = [], spent
     for p in picks:
         size = p.get("size_bytes") or 0
+        if not security_clear(p):
+            q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size,
+                      "when": security_hold_reason(p)}); continue
         if p["repo"] in blocked:
             q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size, "when": "needs license"}); continue
         now = not (s + size > cap and not (s == 0 and size > cap))
@@ -1398,6 +1431,9 @@ def queue_after(run, cap):
         if p["repo"] in taken:
             continue
         size = p.get("size_bytes") or 0
+        if not security_clear(p):
+            q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size,
+                      "when": security_hold_reason(p)}); continue
         if p["repo"] in blocked:
             q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size, "when": "needs license"}); continue
         fits = spent + size <= cap
@@ -1408,12 +1444,18 @@ def queue_after(run, cap):
 
 
 def fetch_approved(spent=0):
-    picks = api("/api/picks?status=approved&include_ok=1")
+    picks = api("/api/picks?status=approved&include_ok=1&security_ok=1")
+    security_held = [p for p in picks if not security_clear(p)]
+    for p in security_held:
+        log(f"security hold {p.get('kind')} {p.get('repo')}: {security_hold_reason(p)}; not downloading")
+    picks = [p for p in picks if security_clear(p)]
     who = sh(["hf", "auth", "whoami"])
     hf_logged_in = who.returncode == 0 and "Not logged in" not in (who.stdout + who.stderr)
     cap = float(ENV["RUN_CAP_GB"]) * 1e9
     floor = float(ENV["FREE_FLOOR_GB"]) * 1e9
     done, waiting = [], []
+    # Held picks are reported with the run (dashboard and notification), not only in the log.
+    waiting.extend((p["repo"], security_hold_reason(p)) for p in security_held)
     # If nothing has downloaded yet this plug-in, let one over-cap item go first so it isn't starved forever.
     if spent == 0:
         big = [p for p in picks if (p.get("size_bytes") or 0) > cap]
@@ -1731,6 +1773,17 @@ def apply_update(pl, report, spent, cap, floor):
     src = STASH / pl["path"]
     new7, old7 = pl["new"][:7], pl["revision"][:7]
     wait = lambda why: report["waiting"].append({"repo": pl["repo"], "from": pl["revision"], "to": pl["new"], "why": why})
+    if pl["kind"] in ("model", "dataset"):
+        why = None
+        try:
+            security = api("/api/picks/scan", "POST", {"repo": pl["repo"], "kind": pl["kind"], "revision": pl["new"]})
+            grade = security.get("overall")
+        except Exception as e:
+            grade = None
+            why = str(e)[:160]
+        if grade not in ("A", "B"):
+            wait(f"security grade {grade or 'unavailable'}; update held for review" + (f" ({why})" if why else ""))
+            return 0
     if spent + pl["download_bytes"] > cap:
         wait(f"{pl['download_bytes']/1e9:.1f} GB to download; over this run's {ENV['RUN_CAP_GB']} GB cap"); return 0
     if free_bytes() - pl["total_bytes"] < floor:
