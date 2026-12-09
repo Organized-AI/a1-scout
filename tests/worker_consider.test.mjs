@@ -212,3 +212,14 @@ test("an answer cached under older rules is recomputed; a current one is served"
   assert.notEqual(again.headline, "stale");
   assert.equal((await consider(env, body).then(r => r.json())).cached, true);
 });
+
+test("the largest single request a session reports (observations.tokens.max_context) is used when present", async () => {
+  const env = await seeded();
+  env.DB._db.exec("CREATE TABLE IF NOT EXISTS sessions (actor TEXT, first_event TEXT, app TEXT, model TEXT, tokens_in INTEGER, turns INTEGER, observations TEXT)");
+  const ins = env.DB._db.prepare("INSERT INTO sessions VALUES ('you', ?, 'claude-code', 'cloud', ?, ?, ?)");
+  for (let i = 0; i < 40; i++) ins.run(new Date().toISOString(), 50_000, 10, JSON.stringify({ tokens: { max_context: 12_000 } }));   // per prompt would say 5k
+  const out = await consider(env, { machine: { chip: "M4", variant: "Pro", memory_gb: 48 } }).then(r => r.json());
+  assert.equal(out.context.p95_tokens, 12_000);
+  assert.ok(out.rules >= 4);
+  assert.match(out.context.basis, /largest single request/);
+});
