@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS picks (
   last_seen TEXT NOT NULL,
   stashed_at TEXT,
   stashed_sha TEXT,
-  stash_path TEXT
+  stash_path TEXT,
+  sec_grade TEXT,
+  sec_report TEXT,
+  sec_scanned_at TEXT
 );
 CREATE INDEX IF NOT EXISTS picks_status ON picks(status, score DESC);
 
