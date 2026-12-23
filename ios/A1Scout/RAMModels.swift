@@ -27,7 +27,12 @@ struct MarketFeed: Decodable, Sendable {
         var stale: Bool?
     }
     struct Meta: Decodable, Sendable {
-        struct Spend: Decodable, Sendable { var budget: Double?; var used: Double? }
+        struct Spend: Decodable, Sendable {
+            let budget: Double?
+            let cap: Double?
+            let used: Double?
+            var limit: Double? { [budget, cap].compactMap { $0 }.min() }
+        }
         var apify: Spend?
     }
     let generatedAt: String?
@@ -36,8 +41,8 @@ struct MarketFeed: Decodable, Sendable {
     let meta: Meta?
     var facebook: Pull.Source? { pull?.sources?["fbm"] }
     var overBudget: Bool {
-        guard let used = meta?.apify?.used, let budget = meta?.apify?.budget else { return false }
-        return used >= budget
+        guard let used = meta?.apify?.used, let limit = meta?.apify?.limit else { return false }
+        return used >= limit
     }
     func stale(at now: Date) -> Bool { pull?.stale == true || !recent(generatedAt, at: now, seconds: 86400) }
 }

@@ -49,6 +49,12 @@ func checkRAM() throws {
      "meta":{"apify":{"budget":6,"used":6.01}}}
     """#.utf8))
     precondition(feed.overBudget && feed.facebook?.status == "not_run")
+    for (used, cap, limit, blocked) in [(6.0136, 5, 5.0, true), (9.99, 15, 10.0, false), (10, 15, 10.0, true)] {
+        let sample: MarketFeed = try RAMService.decode(Data("""
+        {"deals":{"ranked":[]},"meta":{"apify":{"budget":10,"cap":\(cap),"used":\(used)}}}
+        """.utf8))
+        precondition(sample.meta?.apify?.limit == limit && sample.overBudget == blocked)
+    }
     precondition(feed.stale(at: date("2026-12-24T12:00:00Z")!))
     precondition(!feed.deals.ranked[0].available && feed.deals.ranked[0].isFacebook)
     print("RAM Scout checks passed")

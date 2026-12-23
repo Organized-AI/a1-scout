@@ -151,6 +151,11 @@ struct MarketPanel: View {
                     Label(feed.overBudget ? "Search budget reached" : "No fresh Marketplace search", systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline.bold()).foregroundStyle(Color.gold)
                 }
+                if let spend = feed.meta?.apify, let used = spend.used, let limit = spend.limit {
+                    let name = limit == spend.cap ? "Apify account cap" : "RAM Scout budget"
+                    Text("\(used.formatted(.currency(code: "USD"))) used · \(name) \(limit.formatted(.currency(code: "USD")))")
+                        .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                }
                 if let observed = date(feed.facebook?.observedAt) {
                     Text("Last observed \(observed.formatted(date: .abbreviated, time: .shortened)). Verify availability with the seller.")
                         .font(.footnote).foregroundStyle(.secondary)
