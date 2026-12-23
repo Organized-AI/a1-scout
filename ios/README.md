@@ -16,6 +16,15 @@ Use the Scout token from your Mac’s `~/.nvme-stash/scout.env` in the secure si
 
 The app refreshes activity while active every 8 seconds during a run or pending command and every 30 seconds when idle. Pull down for a full refresh. Other lists refresh approximately every two minutes. The Mac agent must be running for live drive control.
 
+## RAM Scout
+
+Use **Browse RAM Scout** on the sign-in screen or the **RAM Scout** tab when connected. The offline A1 demo keeps live services hidden.
+
+- **Market** reads the public rankings from RAM Scout. Search by Mac or chip, filter by Marketplace, and open a deal for its listing and 30-day comparison. **Check a Mac price** compares a seller quote to refurbished asking prices by chip, family and memory. Each configuration uses its own latest observed date and price series. A cached listing or an old observation may no longer be available.
+- **Negotiations** accepts the RAM Scout owner key or sync passphrase. It stays in memory for this session. Lock manually or return after more than five minutes in the background to require another unlock. Saved negotiations and recorded messages remain in the private RAM Scout workspace.
+- Choose **Negotiate** on an eligible Facebook item, or paste a canonical Facebook Marketplace item link to start even when searches are over budget. Enter the asking price and your private opening, counter, final and walk-away amounts. Reopening an active item keeps its existing limits.
+- Review suggested drafts and device checks. Edit your text and copy it to the local clipboard for up to five minutes. The app opens the listing unless you supply a numeric Messenger conversation URL. Confirm the seller and send manually in Messenger. **Mark sent** only records what you sent. Paste the reply and optionally specify the counter to request the next suggestion. No Facebook credentials, inbox access or automatic sending are involved.
+
 ## Checks
 
 From the repository root, run `ios/test.sh` for offline Swift checks. The tests need the macOS Swift toolchain and never call the Worker. For an unsigned device build with the app icon and iOS runtime installed, run

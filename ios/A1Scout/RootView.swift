@@ -48,6 +48,9 @@ struct RootView: View {
                         .tabItem { Label("Picks", systemImage: "square.stack.3d.up.fill") }.tag(1)
                     page("Bench") { BenchView(monitor: monitor) }
                         .tabItem { Label("Bench", systemImage: "chart.bar.fill") }.tag(2)
+                    if monitor.demo == nil {
+                        RAMHome().tabItem { Label("RAM Scout", systemImage: "memorychip") }.tag(3)
+                    }
                 }
                 .task(id: phase) {
                     guard phase == .active, monitor.demo == nil else { return }
@@ -145,6 +148,7 @@ struct RootView: View {
 struct SignIn: View {
     let monitor: Monitor
     @State private var token = ""
+    @State private var showMarket = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -174,6 +178,10 @@ struct SignIn: View {
                 } label: {
                     if monitor.loading { ProgressView().tint(.black) } else { Label("Connect to A1", systemImage: "arrow.right") }
                 }.buttonStyle(ActionButton()).disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || monitor.loading)
+                Button { showMarket = true } label: {
+                    Label("Browse RAM Scout", systemImage: "memorychip")
+                }.buttonStyle(ActionButton(primary: false)).disabled(monitor.loading)
+                    .sheet(isPresented: $showMarket) { RAMHome(standalone: true) }
                 Button("Explore with sample data") { monitor.preview(.busy) }
                     .frame(maxWidth: .infinity, minHeight: 44).disabled(monitor.loading)
             }.frame(maxWidth: 540).padding(22).frame(maxWidth: .infinity)

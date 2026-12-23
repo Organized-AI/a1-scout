@@ -62,6 +62,7 @@ import Foundation
         precondition(monitor.drive == .busy)
         monitor.disconnect()
         precondition(!monitor.connected && monitor.picks == nil)
+        try checkRAM()
         print("A1 Scout checks passed")
     }
 }
