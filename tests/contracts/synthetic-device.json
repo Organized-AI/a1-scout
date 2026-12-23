@@ -1,0 +1,10 @@
+{
+  "schema": "ram-scout-device/v1",
+  "model": "Mac mini",
+  "model_identifier": "Mac17,16",
+  "chip": "Apple M5 Pro",
+  "cpu_cores": 18,
+  "gpu_cores": 20,
+  "memory_gb": 64,
+  "storage_bytes": 2000111165440
+}

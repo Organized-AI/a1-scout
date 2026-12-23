@@ -1,0 +1,23 @@
+{
+  "request": {
+    "repo": "huggingface/OpenEnv",
+    "kind": "code",
+    "status": "approved"
+  },
+  "github": {
+    "full_name": "huggingface/OpenEnv",
+    "default_branch": "main",
+    "size": 95983,
+    "license": {
+      "spdx_id": "BSD-3-Clause"
+    }
+  },
+  "commit": {
+    "sha": "abc123"
+  },
+  "expected": {
+    "id": "code:huggingface/OpenEnv",
+    "license": "BSD-3-Clause",
+    "size_bytes": 98286592
+  }
+}

@@ -1,3 +1,4 @@
+import { workflow } from "./workflow-tracing.js";
 import { waitlistApi, waitlistList, waitlistOwner } from "./waitlist.js";
 import { considerApi, recordConsiderCheck } from "./consider.js";
 import { speedApi } from "./speed.js";
@@ -511,6 +512,9 @@ export function upsertPick(env, c, score, reasons, matched, flags, ts, status = 
 }
 
 async function scan(env, trigger) {
+  return workflow("a1-scout.scout", "a1-scout", env, "", async trace => scanTraced(env, trigger, trace));
+}
+async function scanTraced(env, trigger, trace) {
   await ensureSecuritySchema(env);
   const started = now();
   const profile = await kvGet(env, "profile");
@@ -518,7 +522,8 @@ async function scan(env, trigger) {
   const invBase = new Set(inv.map(baseName));
   const invExact = new Set(inv.map(s => s.toLowerCase()));
   const { w, hits } = themeWeights(profile);
-  const [{ candidates, errors }, work] = await Promise.all([collect(env, w), workIndex(env)]);
+  const [{ candidates, errors }, work] = await trace.span("hf.search", () => Promise.all([collect(env, w), workIndex(env)]));
+  return trace.span("picks.rank", async () => {
   const maxBytes = Number(env.MAX_PICK_GB || 40) * 1e9;
 
   const QUOTA = { model: 6, dataset: 5, space: 3, paper: 3, collection: 2 };
@@ -591,6 +596,7 @@ async function scan(env, trigger) {
     .bind(started, trigger, candidates.length, fresh, auto, note).run();
   return { started, trigger, candidates: candidates.length, kept, new_picks: fresh, security_scanned: securityScans.length,
     security_held: securityScans.filter(s => !["A", "B"].includes(s.grade)).length, auto_approved: auto, errors };
+  });
 }
 
 // Approving a collection queues each of its items as its own pick, sized and scored, for review.
@@ -686,6 +692,11 @@ async function rebuildElo(env, suite) {
 }
 
 async function benchApi(req, env, url, p) {
+  return workflow("a1-scout.bench", "a1-scout", env, req.headers.get("traceparent"), async trace => {
+    return trace.span("validate payload", () => benchApiImpl(req, env, url, p));
+  });
+}
+async function benchApiImpl(req, env, url, p) {
   await benchTables(env);
   if (p === "/api/bench/runs" && req.method === "POST") {
     const raw = await req.text();
@@ -805,7 +816,8 @@ async function api(req, env, url, ctx) {
   const p = url.pathname;
   if (p === "/api/health") return json({ ok: true });
   // Considering a Mac: its own Bearer token (bench:consider), checked inside; it cannot reach any other route.
-  if (p === "/api/bench/consider") return considerApi(req, env, { json, kvGet });
+  if (p === "/api/bench/consider") return workflow("a1-scout.bench", "a1-scout", env, req.headers.get("traceparent"),
+    trace => trace.span("consider", () => considerApi(req, env, { json, kvGet })));
   const pub = await waitlistApi(req, env, url, ctx); // public: docs waitlist + survey
   if (pub) return pub;
   if (!(await signedIn(req, env))) return json({ error: "unauthorized" }, 401);
