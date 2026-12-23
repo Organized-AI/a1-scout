@@ -121,7 +121,7 @@ function toolName(name) {
 function newSig() {
   return { tools: {}, commands: {}, languages: {}, packages: new Set(), models: new Set(), imports: new Set(),
     errors: 0, edits: 0, turns: 0, events: 0, first: null, last: null, id: null, cwd: null, repo: null, model: null, app: null,
-    usage: new Map(), codexTokens: null, llms: {}, buckets: new Set(), subagents: 0, headless: false, failure: null, succeeded: false };
+    usage: new Map(), codexTokens: null, codexMaxContext: 0, llms: {}, buckets: new Set(), subagents: 0, headless: false, failure: null, succeeded: false };
 }
 function stamp(sig, ts) {
   const t = Date.parse(ts || ""); if (!Number.isFinite(t)) return;
@@ -181,6 +181,11 @@ export function readCodex(lines) {
     }
     if (o.type === "turn_context" && p.model) { if (!sig.model) sig.model = String(p.model).slice(0, 40); bump(sig.llms, String(p.model).slice(0, 40)); }
     // Codex logs running totals; keep the largest. Its input_tokens already include the cached part.
+    // The largest single request: last_token_usage is one model call; its input_tokens include the cached part.
+    if (o.type === "event_msg" && p.type === "token_count" && p.info?.last_token_usage) {
+      const ctx = Number(p.info.last_token_usage.input_tokens) || 0;
+      if (ctx > sig.codexMaxContext) sig.codexMaxContext = ctx;
+    }
     if (o.type === "event_msg" && p.type === "token_count" && p.info?.total_token_usage) {
       const t = p.info.total_token_usage;
       if (!sig.codexTokens || (t.total_tokens || 0) >= sig.codexTokens.total) sig.codexTokens = { total: t.total_tokens || 0,
@@ -233,12 +238,22 @@ const HARNESS = [[/[\\/]\.paperclip[\\/]/i, "paperclip"], [/[\\/]\.?openclaw[\\/
 export const harnessOf = cwd => (HARNESS.find(([re]) => re.test(String(cwd || ""))) || [])[1];
 
 const MODEL_RE = /^[a-z0-9][a-z0-9._:\/-]{0,40}$/i;
+// tokens.max_context: the largest prompt one model call carried in this session (its full context: new input plus cached
+// and newly cached tokens). The other token fields are session totals, which say nothing about how much one request holds.
 function tokensOf(sig) {
-  if (sig.codexTokens) { const { total, ...t } = sig.codexTokens; return t; }
+  if (sig.codexTokens) {
+    const { total, ...t } = sig.codexTokens;
+    return sig.codexMaxContext > 0 ? { ...t, max_context: sig.codexMaxContext } : t;
+  }
   if (!sig.usage.size) return undefined;
   const t = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
-  for (const u of sig.usage.values()) { t.input += u.input; t.output += u.output; t.cache_read += u.cache_read; t.cache_write += u.cache_write; bump(sig.llms, String(u.model || "").slice(0, 40)); }
-  return t;
+  let max = 0;
+  for (const u of sig.usage.values()) {
+    t.input += u.input; t.output += u.output; t.cache_read += u.cache_read; t.cache_write += u.cache_write;
+    max = Math.max(max, u.input + u.cache_read + u.cache_write);
+    bump(sig.llms, String(u.model || "").slice(0, 40));
+  }
+  return max > 0 ? { ...t, max_context: max } : t;
 }
 
 // The only shape that leaves the computer.

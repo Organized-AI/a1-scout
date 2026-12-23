@@ -14,8 +14,9 @@ import { speedConsiderApi } from "./speed-consider.js";
 const CORE = globalThis.ConsiderCore;
 const SCOPE = "bench:consider";
 // Bumped whenever the answer's rules change, so a cached answer from older rules is recomputed instead of served.
-// 2: context per prompt, capped at the model window (#29); 3: a workflow with no speed figure is unknown, not slower.
-const RULES = 3;
+// 2: context per prompt, capped at the model window (#29); 3: a workflow with no speed figure is unknown, not slower;
+// 4: the largest single request per session (tokens.max_context) where the agent reports it.
+const RULES = 4;
 const CACHE_TTL = 86400;                // 24 h, per machine and bank
 const SESSION_DAYS = 90;
 const DAY = 86400000;
@@ -88,11 +89,12 @@ async function latestRuns(env, suites) {
 
 // The sessions this user ran in the last 90 days (actor 'you' only). Missing table means no weights, not an error.
 async function workSessions(env) {
-  try {
-    const since = new Date(Date.now() - SESSION_DAYS * DAY).toISOString();
-    const { results } = await env.DB.prepare("SELECT app, model, tokens_in, turns FROM sessions WHERE actor = 'you' AND first_event >= ?").bind(since).all();
-    return results || [];
-  } catch { return []; }
+  const since = new Date(Date.now() - SESSION_DAYS * DAY).toISOString();
+  const q = cols => env.DB.prepare(`SELECT app, model, tokens_in, turns${cols} FROM sessions WHERE actor = 'you' AND first_event >= ?`).bind(since).all();
+  // max_context lives in the stored observations JSON; a sessions table without that column (older schema) still gives
+  // the per-prompt estimate rather than no sessions at all.
+  try { return (await q(", json_extract(observations, '$.tokens.max_context') AS max_context")).results || []; } catch {}
+  try { return (await q("")).results || []; } catch { return []; }
 }
 
 // Each model's context window by name, from the drive catalog the agent pushes (meta.context_tokens, read from the
@@ -126,8 +128,8 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
   const candLabel = `${CORE.chipName(spec.chip, spec.variant)} ${spec.memory_gb}GB`;
   const ownedIds = ownedMacs(runs, owned);
   const weights = CORE.weightsFor(suites, sessions);
-  // p95 of the context one request carries (per turn), not of whole-session totals; capped per model below.
-  const p95Tokens = CORE.p95(CORE.perTurnTokens(sessions));
+  // p95 of the largest single request per session (else input per prompt), not whole-session totals; capped per model below.
+  const p95Tokens = CORE.p95(CORE.contextSamples(sessions));
   const runOf = (suite, mid, model) => runs.find(r => r.suite === suite && r.machine === mid && r.model === model) || null;
   const ownedGb = mid => (CORE.LAB_SPECS[mid] ? CORE.LAB_SPECS[mid].memory_gb : null);
 
@@ -202,7 +204,7 @@ export function considerResult({ spec, suites, owned }, { runs, best, sessions, 
       ? "Each speed is a measured tok/s for the same model on the nearest benched Mac, scaled by Apple's memory-bandwidth ratio. Nothing has run on this Mac."
       : `No Apple bandwidth for this Mac (${cand.bw.why}): fit and memory only, no speed estimate.`,
     owned: ownedIds,
-    context: { p95_tokens: p95Tokens, basis: "p95 of input tokens per prompt (a session's input over its prompts) in the last 90 days of your sessions, capped at each model's context window (most chat suites are judged at the full window); asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
+    context: { p95_tokens: p95Tokens, basis: "p95 of each session's largest single request (where the agent reports it; otherwise input per prompt) in the last 90 days of your sessions, capped at each model's context window (most chat suites are judged at the full window); asr and the router suites (gtm-gate, skill-select, stape-select) are judged on model memory only",
       kv_bytes_per_token: CORE.KV_BYTES_PER_TOKEN, sessions: sessions.length },
     bank_hash: bankHash,
     rules: RULES,
