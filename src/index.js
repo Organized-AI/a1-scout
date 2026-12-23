@@ -4,6 +4,7 @@ import { speedApi } from "./speed.js";
 import { recordSpeedCheck } from "./speed-checks.js";
 import { sessionsApi, sessionOrders, sessionAlerts, workIndex, workBoost } from "./sessions.js";
 import { hubSearch, hubFiles, fillDates, RECENT_ORDER } from "./hub.js";
+import { ensureSecuritySchema, gradeUnscannedPicks, heldReviews, scanSecurityPick, secDownloadOk, setClearance, validSecurityRepoId } from "./security.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
 // actually building, stores picks in D1, serves them to the Mac agent that fills the
@@ -490,6 +491,7 @@ const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.creat
 // was added and its partial size are kept; otherwise the agent would download the whole repo. An explicit add
 // (POST /api/picks/add, explicit = true) replaces them as before, so adding the whole repo on purpose still works.
 const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_type(picks.extra, '$.include') = 'array')`;
+const SAME_FILES = `(excluded.sha IS picks.sha AND (${KEEP_INCLUDE} OR json_extract(excluded.extra, '$.include') IS json_extract(picks.extra, '$.include')))`;
 export function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new", explicit = false) {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
@@ -497,6 +499,10 @@ export function upsertPick(env, c, score, reasons, matched, flags, ts, status = 
       extra=CASE WHEN ${KEEP_INCLUDE} THEN json_patch(excluded.extra, json_object('include', json(json_extract(picks.extra, '$.include')),
         'added', json_extract(picks.extra, '$.added'))) ELSE excluded.extra END,
       sha=excluded.sha,
+      -- A grade is for one revision and one include list: changing either clears it, so what downloads is graded first.
+      sec_grade=CASE WHEN ${SAME_FILES} THEN picks.sec_grade END,
+      sec_report=CASE WHEN ${SAME_FILES} THEN picks.sec_report END,
+      sec_scanned_at=CASE WHEN ${SAME_FILES} THEN picks.sec_scanned_at END,
       size_bytes=CASE WHEN ${KEEP_INCLUDE} THEN picks.size_bytes ELSE COALESCE(excluded.size_bytes, picks.size_bytes) END,
       score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
       matched_repos=excluded.matched_repos, license=excluded.license, gated=excluded.gated, flags=excluded.flags, last_seen=excluded.last_seen`)
@@ -505,6 +511,7 @@ export function upsertPick(env, c, score, reasons, matched, flags, ts, status = 
 }
 
 async function scan(env, trigger) {
+  await ensureSecuritySchema(env);
   const started = now();
   const profile = await kvGet(env, "profile");
   const inv = profile?.inventory || [];
@@ -561,6 +568,8 @@ async function scan(env, trigger) {
   const kept = stmts.length;
   for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   const fresh = (await env.DB.prepare("SELECT COUNT(*) n FROM picks WHERE first_seen=?").bind(started).first()).n;
+  // Grade before auto-approval; scanner/network failures become E, are held, and are graded again later.
+  const securityScans = await gradeUnscannedPicks(env, 10);
 
   // Auto-approve a few small, clean, high-scoring models/datasets so the drive fills without a
   // visit to the page. Spaces, papers and collections always wait for you.
@@ -570,7 +579,7 @@ async function scan(env, trigger) {
     const used = (await env.DB.prepare("SELECT COUNT(*) n FROM picks WHERE auto=1 AND first_seen>=?").bind(weekAgo).first()).n;
     const room = Math.max(0, Number(env.AUTO_APPROVE_PER_WEEK || 3) - used);
     if (room) {
-      const rows = (await env.DB.prepare(`SELECT id FROM picks WHERE status='new' AND flags='[]' AND score>=?
+      const rows = (await env.DB.prepare(`SELECT id FROM picks WHERE status='new' AND flags='[]' AND sec_grade IN ('A','B') AND score>=?
         AND kind IN ('model','dataset') AND size_bytes<=? ORDER BY score DESC LIMIT ?`)
         .bind(Number(env.AUTO_APPROVE_MIN_SCORE || 70), Number(env.AUTO_APPROVE_MAX_GB || 6) * 1e9, room).all()).results;
       for (const r of rows) await env.DB.prepare("UPDATE picks SET status='approved', auto=1 WHERE id=?").bind(r.id).run();
@@ -580,7 +589,8 @@ async function scan(env, trigger) {
   const note = errors.length ? `${errors.length} query errors: ${errors.slice(0, 3).join("; ")}` : null;
   await env.DB.prepare("INSERT INTO runs (started,trigger,candidates,new_picks,auto_approved,note) VALUES (?,?,?,?,?,?)")
     .bind(started, trigger, candidates.length, fresh, auto, note).run();
-  return { started, trigger, candidates: candidates.length, kept, new_picks: fresh, auto_approved: auto, errors };
+  return { started, trigger, candidates: candidates.length, kept, new_picks: fresh, security_scanned: securityScans.length,
+    security_held: securityScans.filter(s => !["A", "B"].includes(s.grade)).length, auto_approved: auto, errors };
 }
 
 // Approving a collection queues each of its items as its own pick, sized and scored, for review.
@@ -806,6 +816,34 @@ async function api(req, env, url, ctx) {
   const sess = await sessionsApi(req, env, url, p, { kvGet, kvSet });
   if (sess) return sess;
 
+  if (p === "/api/picks/scan" && req.method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    try {
+      if (body.id || body.repo) return json(await scanSecurityPick(env, {
+        id: body.id || null, repo: body.repo || null, kind: body.kind || null, revision: body.revision || null,
+        include: body.include,
+      }));
+      const limit = Number.isInteger(body.limit) ? Math.max(1, Math.min(10, body.limit)) : 10;
+      const results = await gradeUnscannedPicks(env, limit);
+      return json({ ok: true, scanned: results.length, results });
+    } catch (e) {
+      return json({ ok: false, error: String(e).slice(0, 250) }, 400);
+    }
+  }
+
+  if (p === "/api/security/held" && req.method === "GET") return json(await heldReviews(env));
+  if (p === "/api/security/clear" && req.method === "POST") {
+    // A person's decision: it takes a signed-in browser on this site. SCOUT_TOKEN alone (the Mac agent, scripts) is refused.
+    const origin = req.headers.get("origin");
+    if ((origin && origin !== url.origin) || !(await sessionOk(req, env) || await accessOk(req, env)))
+      return json({ error: "clear a grade from the signed-in dashboard" }, 403);
+    const b = await req.json().catch(() => null);
+    try {
+      const r = await setClearance(env, b || {});
+      return r ? json(r) : json({ error: "that grade changed since you opened it; reload and review it again" }, 409);
+    } catch (e) { return json({ error: String(e.message || e).slice(0, 250) }, 400); }
+  }
+
   if (p === "/api/state" && req.method === "GET") {
     const profile = await kvGet(env, "profile");
     const { w, hits } = themeWeights(profile);
@@ -831,6 +869,8 @@ async function api(req, env, url, ctx) {
     const limit = int("limit", status ? 300 : 400), offset = int("offset", 0);
     if (!(limit >= 1 && limit <= PICKS_MAX_LIMIT)) return json({ error: `limit must be 1-${PICKS_MAX_LIMIT}` }, 400);
     if (!(offset >= 0)) return json({ error: "offset must be 0 or more" }, 400);
+    const securityGate = status === "approved" && url.searchParams.get("security_ok") === "1";
+    if (securityGate) await ensureSecuritySchema(env);
     const where = [status && "status=?", kind && "kind=?"].filter(Boolean);
     // id breaks score ties, so pages never overlap or skip a row
     const byStatus = status ? "" : "CASE status WHEN 'approved' THEN 0 WHEN 'new' THEN 1 WHEN 'stashed' THEN 2 ELSE 3 END, ";
@@ -839,6 +879,7 @@ async function api(req, env, url, ctx) {
     let rows = (await env.DB.prepare(`SELECT * FROM picks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .bind(...[status, kind].filter(Boolean), limit, offset).all()).results.map(shapePick);
     // An agent that can't honor include lists would download whole repos (Gemma Scope is hundreds of GB): hold those back.
+    if (status === "approved" && url.searchParams.get("security_ok") === "1") rows = rows.filter(secDownloadOk);
     if (status === "approved" && url.searchParams.get("include_ok") !== "1") rows = rows.filter(r => !r.extra?.include);
     return json(rows);
   }
@@ -884,7 +925,7 @@ async function api(req, env, url, ctx) {
       if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return json({ error: "code repo must be owner/name on GitHub" }, 400);
       return json(await addCodePick(env, repo, { theme, note, source, status }));
     }
-    if (!repo || !["model", "dataset", "space"].includes(kind)) return json({ error: "repo and kind (model|dataset|space|code) required" }, 400);
+    if (!validSecurityRepoId(repo) || !["model", "dataset", "space"].includes(kind)) return json({ error: "valid repo owner/name and kind (model|dataset|space|code) required" }, 400);
     const existing = await env.DB.prepare("SELECT status FROM picks WHERE id=?").bind(`${kind}:${repo}`).first();
     if (existing?.status === "stashed") return json({ ok: true, id: `${kind}:${repo}`, already: "stashed" });
     const fields = kind === "model" ? ["usedStorage", "sha", "gated", "cardData", "likes", "lastModified", "createdAt", "library_name", "tags", "trendingScore"]
