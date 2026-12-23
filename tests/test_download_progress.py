@@ -35,6 +35,20 @@ class FetchCounter(unittest.TestCase):
     def test_reads_the_latest_count(self):
         self.assertEqual(A.fetch_progress(HF_ERR), (106065, 133850))
 
+    def test_big_repos_report_a_count_without_a_total(self):
+        # hf 1.8 on DTap-Bench: "Number of files in the repo is unreliable. Using `list_repo_tree`..."
+        self.assertEqual(A.fetch_progress("Fetching ... files: 0it [00:00, ?it/s]\nFetching ... files: 4812it [03:10, 25.3it/s]"), (4812, None))
+
+    def test_file_count_comes_from_the_hub_and_respects_include(self):
+        orig = A.hub_tree
+        A.hub_tree = lambda kind, repo, rev: {"a/1.json": ("x", 1), "a/2.json": ("x", 1), "b/3.json": ("x", 1)} if (kind, repo, rev) == ("dataset", "org/r", "abc") else {}
+        try:
+            cmd = ["caffeinate", "-i", "hf", "download", "org/r", "--repo-type", "dataset", "--local-dir", "/x", "--revision", "abc"]
+            self.assertEqual(A.repo_file_count(cmd), 3)
+            self.assertEqual(A.repo_file_count(cmd + ["--include", "a/*"]), 2)
+        finally:
+            A.hub_tree = orig
+
     def test_none_before_hf_reports(self):
         self.assertIsNone(A.fetch_progress("Warning: You are sending unauthenticated requests\n"))
 
@@ -78,6 +92,45 @@ class CachedCommit(unittest.TestCase):
             self.assertIsNone(A.cached_commit(Path(d)))
 
 
+class GoneFromTheHub(unittest.TestCase):
+    """nvidia/Nemotron-RL-Agentic-Conversational-Tool-Use-Seed-v1 was approved, then taken off the Hub (2026-11-12)."""
+    ERR = "Error: Dataset 'nvidia/Nemotron-RL-Agentic-Conversational-Tool-Use-Seed-v1' not found. If the repo is private, make sure you are authenticated."
+
+    def test_the_real_error_text_reads_as_gone_not_as_a_license(self):
+        self.assertTrue(A.GONE_RE.search(self.ERR))
+        self.assertFalse(A.LICENSE_RE.search(self.ERR))
+
+    def test_gone_only_when_the_hub_says_so(self):
+        self.assertTrue(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (401, b"")))
+        self.assertTrue(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (404, b"")))
+        self.assertFalse(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (200, b"{}")))   # gated repos still answer
+        self.assertFalse(A.hub_gone("nvidia/x", "dataset", http=lambda u, m: (0, b"")))       # offline is not proof
+
+    def test_a_refused_token_is_not_proof_a_repo_is_gone(self):
+        """A revoked or expired HF token makes every repo answer 401: no pick may be retired on that."""
+        orig = A.hf_headers
+        hub = lambda whoami: (lambda u, m: (whoami, b"") if u.endswith("/api/whoami-v2") else (401, b""))
+        try:
+            A.hf_headers = lambda: {"user-agent": "a1-scout-agent", "authorization": "Bearer hf_expired"}
+            self.assertFalse(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(401)))    # token refused
+            self.assertFalse(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(0)))      # Hub unreachable
+            self.assertTrue(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(200)))     # token fine, repo 401
+            A.hf_headers = lambda: {"user-agent": "a1-scout-agent"}
+            self.assertTrue(A.gone_from_hub(self.ERR, "nvidia/x", "dataset", http=hub(401)))     # no token: 401 is the Hub's answer
+            self.assertFalse(A.gone_from_hub("", "nvidia/x", "dataset", http=hub(200)))           # no error text, nothing to retire
+        finally:
+            A.hf_headers = orig
+
+    def test_retiring_skips_the_pick(self):
+        calls, orig = [], A.api
+        A.api = lambda path, method="GET", body=None, raw=False: calls.append((path, method, body)) or {"ok": True}
+        try:
+            self.assertTrue(A.retire_pick({"id": "dataset:nvidia/x", "repo": "nvidia/x", "kind": "dataset"}))
+        finally:
+            A.api = orig
+        self.assertEqual(calls, [("/api/picks/status", "POST", {"id": "dataset:nvidia/x", "status": "skipped"})])
+
+
 class HfDownload(unittest.TestCase):
     def setUp(self):
         self.posts, self._activity, self._progress = [], A.activity, A.PROGRESS
@@ -107,9 +160,58 @@ class HfDownload(unittest.TestCase):
         self.assertEqual(walked, [])
         self.assertEqual(A.last_progress(DTAP["repo"])["done_files"], 1000)
 
+    def test_uncounted_repo_gets_its_total_from_the_hub(self):
+        hf = fake_hf("printf 'Fetching ... files: 0it [00:00, ?it/s]\n' >&2\nsleep 1\nprintf 'Fetching ... files: 1000it [00:01, 9it/s]\n' >&2\nsleep 17\n")
+        r = A.hf_download([hf], Path(self.tmp.name), 8_000_000, count_files=lambda args: 4000)
+        self.assertEqual(r.returncode, 0)
+        cur = self.posts[-1]["current"]
+        self.assertEqual((cur["done_files"], cur["total_files"], cur["done_bytes"]), (1000, 4000, 2_000_000))
+
+    def test_a_network_timeout_resumes_instead_of_failing_the_item(self):
+        import subprocess
+        outs = [subprocess.CompletedProcess([], 1, "", "httpx.ReadTimeout: The read operation timed out"),
+                subprocess.CompletedProcess([], 0, "/dest", "")]
+        tries, logs, orig = [], [], A.log
+        A.log = logs.append
+        try:
+            r = A.hf_download(["hf"], Path(self.tmp.name), 1000, once=lambda *a: tries.append(a) or outs[len(tries) - 1], pause=0)
+        finally:
+            A.log = orig
+        self.assertEqual((r.returncode, len(tries)), (0, 2))
+        self.assertIn("resuming, try 2 of 4", logs[0])
+
+    def test_gives_up_after_the_last_try_and_never_retries_a_refusal(self):
+        import subprocess
+        orig = A.log; A.log = lambda m: None
+        try:
+            tries = []
+            fail = lambda *a: tries.append(1) or subprocess.CompletedProcess([], 1, "", "httpx.ReadTimeout")
+            self.assertEqual(A.hf_download(["hf"], Path(self.tmp.name), 1, once=fail, pause=0).returncode, 1)
+            self.assertEqual(len(tries), A.HF_TRIES)
+            tries.clear()
+            gone = lambda *a: tries.append(1) or subprocess.CompletedProcess([], 1, "", "Error: Dataset 'x/y' not found.")
+            A.hf_download(["hf"], Path(self.tmp.name), 1, once=gone, pause=0)
+            self.assertEqual(len(tries), 1)
+        finally:
+            A.log = orig
+
+    def test_a_rate_limit_waits_then_resumes(self):
+        import subprocess
+        # 2026-11-12 18:00: the run died on this with 124,062 of 133,850 files down.
+        limited = subprocess.CompletedProcess([], 1, "", "429 Client Error: Too Many Requests for url: https://huggingface.co/api/resolve-cache/datasets/x/y/judge_result.json.\nWe had to rate limit your IP")
+        outs, tries, logs, orig = [limited, limited, subprocess.CompletedProcess([], 0, "/dest", "")], [], [], A.log
+        A.log = logs.append
+        try:
+            r = A.hf_download(["hf"], Path(self.tmp.name), 1000, once=lambda *a: tries.append(a) or outs[len(tries) - 1], pause=0, rate_pause=0)
+        finally:
+            A.log = orig
+        self.assertEqual((r.returncode, len(tries)), (0, 3))
+        self.assertIn("rate limit", logs[0])
+        self.assertIn("hf auth login", logs[0])
+
     def test_failure_keeps_the_error_text(self):
         hf = fake_hf("echo 'GatedRepoError: 403 Client Error' >&2\nexit 1\n")
-        r = A.hf_download([hf], Path(self.tmp.name), 1000)
+        r = A.hf_download([hf], Path(self.tmp.name), 1000, count_files=lambda args: None)
         self.assertEqual(r.returncode, 1)
         self.assertIn("403", r.stderr)
 

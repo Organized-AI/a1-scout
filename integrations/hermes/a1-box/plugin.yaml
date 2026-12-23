@@ -1,0 +1,10 @@
+name: a1-box
+version: 1.0.0
+description: Check and run the A1 drive on this Mac without a screen - A1 Scout, its LaunchAgents and oMLX
+provides_tools:
+  - a1_box_status
+  - a1_scout_run
+  - a1_omlx_restart
+  - a1_box_repair
+  - a1_eject
+author: Organized AI
