@@ -491,6 +491,7 @@ const withDates = c => ({ ...(c.extra || {}), ...(c.created ? { created: c.creat
 // was added and its partial size are kept; otherwise the agent would download the whole repo. An explicit add
 // (POST /api/picks/add, explicit = true) replaces them as before, so adding the whole repo on purpose still works.
 const KEEP_INCLUDE = `(?19 = 0 AND json_extract(excluded.extra, '$.include') IS NULL AND json_type(picks.extra, '$.include') = 'array')`;
+const SAME_FILES = `(excluded.sha IS picks.sha AND (${KEEP_INCLUDE} OR json_extract(excluded.extra, '$.include') IS json_extract(picks.extra, '$.include')))`;
 export function upsertPick(env, c, score, reasons, matched, flags, ts, status = "new", explicit = false) {
   return env.DB.prepare(`INSERT INTO picks (id,kind,title,summary,extra,repo,sha,size_bytes,score,theme,reasons,matched_repos,license,gated,flags,status,first_seen,last_seen)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
@@ -498,10 +499,10 @@ export function upsertPick(env, c, score, reasons, matched, flags, ts, status = 
       extra=CASE WHEN ${KEEP_INCLUDE} THEN json_patch(excluded.extra, json_object('include', json(json_extract(picks.extra, '$.include')),
         'added', json_extract(picks.extra, '$.added'))) ELSE excluded.extra END,
       sha=excluded.sha,
-      -- A grade is for one revision: a new sha clears it, so the new revision is graded before it can download.
-      sec_grade=CASE WHEN excluded.sha IS picks.sha THEN picks.sec_grade END,
-      sec_report=CASE WHEN excluded.sha IS picks.sha THEN picks.sec_report END,
-      sec_scanned_at=CASE WHEN excluded.sha IS picks.sha THEN picks.sec_scanned_at END,
+      -- A grade is for one revision and one include list: changing either clears it, so what downloads is graded first.
+      sec_grade=CASE WHEN ${SAME_FILES} THEN picks.sec_grade END,
+      sec_report=CASE WHEN ${SAME_FILES} THEN picks.sec_report END,
+      sec_scanned_at=CASE WHEN ${SAME_FILES} THEN picks.sec_scanned_at END,
       size_bytes=CASE WHEN ${KEEP_INCLUDE} THEN picks.size_bytes ELSE COALESCE(excluded.size_bytes, picks.size_bytes) END,
       score=excluded.score, theme=excluded.theme, reasons=excluded.reasons,
       matched_repos=excluded.matched_repos, license=excluded.license, gated=excluded.gated, flags=excluded.flags, last_seen=excluded.last_seen`)
@@ -567,7 +568,7 @@ async function scan(env, trigger) {
   const kept = stmts.length;
   for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   const fresh = (await env.DB.prepare("SELECT COUNT(*) n FROM picks WHERE first_seen=?").bind(started).first()).n;
-  // Grade before auto-approval; scanner/network failures become C and remain held.
+  // Grade before auto-approval; scanner/network failures become E, are held, and are graded again later.
   const securityScans = await gradeUnscannedPicks(env, 10);
 
   // Auto-approve a few small, clean, high-scoring models/datasets so the drive fills without a
@@ -820,6 +821,7 @@ async function api(req, env, url, ctx) {
     try {
       if (body.id || body.repo) return json(await scanSecurityPick(env, {
         id: body.id || null, repo: body.repo || null, kind: body.kind || null, revision: body.revision || null,
+        include: body.include,
       }));
       const limit = Number.isInteger(body.limit) ? Math.max(1, Math.min(10, body.limit)) : 10;
       const results = await gradeUnscannedPicks(env, limit);

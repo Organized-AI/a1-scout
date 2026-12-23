@@ -52,13 +52,46 @@ const LITERAL_ALLOWLIST = new Set([
 const GRADE_ORDER = ["A", "B", "C", "D", "F"];
 // A scan that failed (network, Hub 429, D1) is stored as E: never downloadable, graded again after this long.
 const ERROR_RETRY_MS = 60 * 60 * 1000;
-const GGUF_VALUE_SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 4 };
+const GGUF_VALUE_SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 const HEADER_CAP = 24 * 1024 * 1024; // Range cap; weights are never fetched. Large-vocab GGUF metadata runs 10-20MB.
+const HEADER_FIRST_TRY = 1024 * 1024; // most headers (and every later shard's) parse long before the cap
+// Every GGUF a download would fetch is inspected. Above this many the pick is held: narrow it with an include list.
+const MAX_GGUF_FILES = 24;
 const REPO_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function validSecurityRepoId(repo) {
   return typeof repo === "string" && repo.length <= 200 && REPO_ID_RE.test(repo) && !repo.includes("..");
 }
+
+// --- which files a grade covers ----------------------------------------------
+
+// The include list (hf download --include globs) a pick is limited to, or null for the whole repo.
+export function includeOf(pick) {
+  let extra = pick?.extra;
+  if (typeof extra === "string") { try { extra = JSON.parse(extra); } catch { return null; } }
+  return Array.isArray(extra?.include) && extra.include.length ? extra.include : null;
+}
+
+const includeKey = include => JSON.stringify(include?.length ? [...new Set(include)].sort() : null);
+
+export function validInclude(include) {
+  return include == null || (Array.isArray(include) && include.length <= 20 &&
+    include.every(g => typeof g === "string" && g && g.length <= 300 && !g.includes("..")));
+}
+
+// fnmatch as the hf CLI applies it: * and ? also cross folders, and "dir/" means everything under dir.
+// Character classes are not translated, so a pattern with one is refused rather than matched differently here.
+function includeMatcher(include) {
+  if (!include?.length) return () => true;
+  if (include.some(g => g.includes("["))) return null;
+  const res = include.map(g => new RegExp("^" + (g.endsWith("/") ? g + "*" : g)
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "s"));
+  return name => res.some(rx => rx.test(name));
+}
+
+// A failure of the network or the Hub, not a finding about the repo: the pick is stored as E and graded again later.
+class TransientScanError extends Error {}
+const isTransientStatus = status => status === 408 || status === 425 || status === 429 || status >= 500;
 
 export function lintTemplate(template) {
   const findings = [];
@@ -128,8 +161,9 @@ function parseGgufMetadataInner(view, buf) {
       const count = Number(view.getBigUint64(off + 4, true));
       off += 12;
       if (etype === 8) {
-        val = [];
-        for (let j = 0; j < count; j++) { let s; [s, off] = readGgufString(view, off, utf8); val.push(s); }
+        // Vocabularies: step over them without decoding, so inspecting many files stays cheap.
+        for (let j = 0; j < count; j++) off += 8 + Number(view.getBigUint64(off, true));
+        val = `<array type=8 len=${count}>`;
       } else {
         const esize = GGUF_VALUE_SIZES[etype];
         if (esize === undefined) throw new Error(`unknown gguf array element type ${etype}`);
@@ -255,80 +289,150 @@ function hfFileUrl(repo, revision, path) {
   return `https://huggingface.co/${repo.split("/").map(encodeURIComponent).join("/")}/resolve/${encodeURIComponent(revision)}/${safePath.map(encodeURIComponent).join("/")}`;
 }
 
-async function scanL2(repo, meta, env, revision) {
+// GET one file of a repo. The HF token goes to huggingface.co only: redirects to the CDN are followed by hand, without it.
+async function fetchHubFile(url, range, env) {
+  let next = url;
+  for (let hop = 0; hop < 5; hop++) {
+    const target = new URL(next);
+    if (target.protocol !== "https:") throw new Error("Hub redirected to a non-https address");
+    const headers = { range, "user-agent": "a1-scout (organized-ai)" };
+    if (env.HF_TOKEN && target.hostname === "huggingface.co") headers.authorization = `Bearer ${env.HF_TOKEN}`;
+    let r;
+    try { r = await fetch(next, { headers, redirect: "manual" }); }
+    catch (e) { throw new TransientScanError(`Hub file request failed: ${e.message || e}`); }
+    const location = r.headers.get("location");
+    if (r.status >= 300 && r.status < 400 && location) {
+      await r.body?.cancel().catch(() => {});
+      next = new URL(location, next).href;
+      continue;
+    }
+    if (!r.ok) {
+      await r.body?.cancel().catch(() => {});
+      const message = `Hub file HTTP ${r.status}`;
+      throw isTransientStatus(r.status) ? new TransientScanError(message) : new Error(message);
+    }
+    return r;
+  }
+  throw new Error("too many redirects from the Hub");
+}
+
+// Stream a GGUF's metadata, stopping as soon as it parses and never past HEADER_CAP, even if the CDN ignores Range.
+async function readGgufHeader(url, env) {
+  const r = await fetchHubFile(url, `bytes=0-${HEADER_CAP - 1}`, env);
+  if (!r.body) throw new Error("GGUF header has no response body");
+  const reader = r.body.getReader();
+  let buf = new Uint8Array(HEADER_FIRST_TRY), got = 0, tryAt = HEADER_FIRST_TRY;
+  try {
+    for (;;) {
+      let chunk;
+      try { chunk = await reader.read(); }
+      catch (e) { throw new TransientScanError(`GGUF header read failed: ${e.message || e}`); }
+      if (!chunk.done) {
+        const part = chunk.value.subarray(0, HEADER_CAP - got);
+        if (got + part.length > buf.length) {
+          const bigger = new Uint8Array(Math.min(HEADER_CAP, Math.max(buf.length * 2, got + part.length)));
+          bigger.set(buf.subarray(0, got));
+          buf = bigger;
+        }
+        buf.set(part, got);
+        got += part.length;
+      }
+      const last = chunk.done || got >= HEADER_CAP;
+      if (!last && got < tryAt) continue;
+      try { return { metadata: parseGgufMetadata(buf.subarray(0, got)), bytes: got }; }
+      catch (e) {
+        if (last || !/^header truncated/.test(e.message)) throw e;
+        tryAt = got * 2;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
+
+async function scanL2(repo, meta, env, revision, include = null) {
   const evidence = { source: null, displayed_len: null, actual_len: null, mismatch: false };
   const notes = [];
-  let displayed = meta.gguf?.chat_template ?? meta.config?.chat_template ?? null;
-  let actual = null;
+  const findings = [];
+  const displayed = meta.gguf?.chat_template ?? meta.config?.chat_template ?? null;
   const siblings = (meta.siblings || []).map(s => s.rfilename || "");
-  const ggufs = siblings.filter(f => f.toLowerCase().endsWith(".gguf")).sort();
+  const inScope = includeMatcher(include);
+  evidence.displayed_len = displayed ? displayed.length : null;
+  if (!inScope) return ["C", evidence, ["include list uses a [..] pattern, which cannot be matched to exact files; review required"]];
+  const covered = siblings.filter(inScope);
+  if (!covered.length) return ["C", evidence, ["include list matches no file at this revision; review required"]];
+  const ggufs = covered.filter(f => f.toLowerCase().endsWith(".gguf")).sort();
+  const templates = []; // [file, template] for every template a download would bring
+  let unread = false;
+  if (ggufs.length > MAX_GGUF_FILES) {
+    evidence.source = "not inspected";
+    return ["C", evidence, [`${ggufs.length} GGUF files would download, more than the ${MAX_GGUF_FILES} one scan inspects; add an include list for the files you want`]];
+  }
   if (ggufs.length) {
-    try {
-      const r = await fetch(hfFileUrl(repo, revision, ggufs[0]), {
-        headers: { range: `bytes=0-${HEADER_CAP - 1}`, "user-agent": "a1-scout (organized-ai)" },
-        redirect: "follow",
-      });
-      if (!r.ok) throw new Error(`Hub header HTTP ${r.status}`);
-      // Stream-read at most HEADER_CAP bytes, then cancel: even if the CDN
-      // ignores Range we never pull a weight shard into isolate memory.
-      const reader = r.body.getReader();
-      const chunks = [];
-      let got = 0;
-      while (got < HEADER_CAP) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got += value.length;
+    evidence.gguf_files = [];
+    for (const file of ggufs) {
+      try {
+        const { metadata, bytes } = await readGgufHeader(hfFileUrl(repo, revision, file), env);
+        // tokenizer.chat_template, plus named variants (tokenizer.chat_template.tool_use and the like)
+        const own = Object.entries(metadata).filter(([k, v]) => /^tokenizer\.chat_template(\.|$)/.test(k) && typeof v === "string" && v);
+        for (const [key, template] of own) templates.push([file, template, key === "tokenizer.chat_template"]);
+        evidence.gguf_files.push({ file, header_bytes: bytes, templates: own.length });
+      } catch (e) {
+        if (e instanceof TransientScanError) throw e;
+        unread = true;
+        evidence.gguf_files.push({ file, error: String(e.message || e).slice(0, 160) });
+        notes.push(`could not independently read GGUF header of ${file}: ${e.message || e}`);
       }
-      await reader.cancel().catch(() => {});
-      const buf = new Uint8Array(Math.min(got, HEADER_CAP));
-      let at = 0;
-      for (const c of chunks) { buf.set(c.subarray(0, buf.length - at), at); at += Math.min(c.length, buf.length - at); }
-      const md = parseGgufMetadata(buf);
-      actual = md["tokenizer.chat_template"] ?? null;
-      evidence.source = `range-read header of ${ggufs[0]} (${buf.length} bytes)`;
-    } catch (e) {
-      notes.push(`could not independently read GGUF header: ${e.message || e}`);
-      evidence.source = "hub api only (header read failed)";
     }
+    evidence.source = `range-read headers of ${ggufs.length} GGUF file${ggufs.length === 1 ? "" : "s"}`;
   } else {
     for (const name of ["chat_template.jinja", "tokenizer_config.json"]) {
       if (!siblings.includes(name)) continue;
       try {
-        const r = await fetch(hfFileUrl(repo, revision, name), {
-          headers: { range: "bytes=0-1048575", "user-agent": "a1-scout (organized-ai)" }, redirect: "follow",
-        });
+        const r = await fetchHubFile(hfFileUrl(repo, revision, name), "bytes=0-1048575", env);
         const text = await readCappedText(r, 1048576, name);
-        actual = name.endsWith(".json") ? (JSON.parse(text).chat_template ?? null) : text;
+        const actual = name.endsWith(".json") ? (JSON.parse(text).chat_template ?? null) : text;
+        // tokenizer_config.json may hold a list of named templates instead of one string
+        if (Array.isArray(actual)) for (const t of actual) { if (typeof t?.template === "string") templates.push([name, t.template, t.name === "default"]); }
+        else if (typeof actual === "string" && actual) templates.push([name, actual, true]);
         evidence.source = `fetched ${name}`;
       } catch (e) {
+        if (e instanceof TransientScanError) throw e;
+        unread = true;
         notes.push(`could not fetch ${name}: ${e.message || e}`);
       }
       break;
     }
   }
-  evidence.displayed_len = displayed ? displayed.length : null;
-  evidence.actual_len = actual ? actual.length : null;
+  evidence.actual_len = templates.length ? templates[0][1].length : null;
 
-  const findings = [];
-  if (displayed && actual && displayed.trim() !== actual.trim()) {
-    evidence.mismatch = true;
-    findings.push({
-      severity: "critical",
-      why: "template shown on the Hub differs from the template inside the downloadable file",
-      match: "", context: "",
-    });
+  // The same template usually repeats across quants: lint each distinct one once, but name every file that differs
+  // from the one the Hub shows.
+  const linted = new Set();
+  for (const [file, template, main] of templates) {
+    if (main && typeof displayed === "string" && displayed && displayed.trim() !== template.trim()) {
+      evidence.mismatch = true;
+      findings.push({
+        severity: "critical", file,
+        why: "template shown on the Hub differs from the template inside the downloadable file",
+        match: "", context: "",
+      });
+    }
+    if (linted.has(template)) continue;
+    linted.add(template);
+    findings.push(...lintTemplate(template).map(f => ({ ...f, file })));
   }
-  const template = actual || displayed;
-  if (template) findings.push(...lintTemplate(template));
-  else notes.push(ggufs.length ? "template not recovered; lint skipped" : "no chat template found in repo");
+  if (!templates.length && typeof displayed === "string") findings.push(...lintTemplate(displayed));
+  if (!templates.length) notes.push(ggufs.length ? "template not recovered from any GGUF" : "no chat template found in repo");
 
-  const sevRank = { critical: 4, high: 3, medium: 2, low: 1 };
-  const worst = findings.reduce((w, f) => Math.max(w, sevRank[f.severity] || 0), 0);
+  const worst = findings.reduce((w, f) => Math.max(w, SEV_RANK[f.severity] || 0), 0);
   let grade = { 4: "F", 3: "D", 2: "C", 1: "B", 0: "A" }[worst];
-  if (!template || !actual) grade = "C";
-  if (displayed && !actual) notes.push("downloadable template was not independently verified; review required");
-  evidence.findings = findings.slice(0, 25);
+  // A file that could not be read never clears, and never hides a worse finding in another file.
+  if ((unread || !templates.length) && ["A", "B"].includes(grade)) grade = "C";
+  if (displayed && !templates.length) notes.push("downloadable template was not independently verified; review required");
+  evidence.findings = findings.sort((x, y) => (SEV_RANK[y.severity] || 0) - (SEV_RANK[x.severity] || 0)).slice(0, 25);
   return [grade, evidence, notes];
 }
 
@@ -369,15 +473,24 @@ function scanL5(repo, meta, kind = "model") {
 async function fetchJson(url, env) {
   const headers = { "user-agent": "a1-scout (organized-ai)" };
   if (env.HF_TOKEN) headers.authorization = `Bearer ${env.HF_TOKEN}`;
-  const r = await fetch(url, { headers });
-  if (!r.ok) throw new Error(`HF ${r.status} on ${url.slice(0, 100)}`);
+  let r;
+  try { r = await fetch(url, { headers }); }
+  catch (e) { throw new TransientScanError(`HF request failed: ${e.message || e}`); }
+  if (!r.ok) {
+    const message = `HF ${r.status} on ${url.slice(0, 100)}`;
+    throw isTransientStatus(r.status) ? new TransientScanError(message) : new Error(message);
+  }
   return r.json();
 }
 
+// Optional evidence: a definite refusal means "no evidence" (null, so the pick is held); an outage is retried.
+const orNull = e => { if (e instanceof TransientScanError) throw e; return null; };
+
 // Full pre-download scan of one Hub repo. kind: "model" | "dataset".
-export async function scanRepoSecurity(repo, kind, env, revision = null) {
+export async function scanRepoSecurity(repo, kind, env, revision = null, include = null) {
   if (!validSecurityRepoId(repo)) throw new Error("invalid Hugging Face repo id");
   if (!["model", "dataset"].includes(kind)) throw new Error("security scan supports models and datasets only");
+  if (!validInclude(include)) throw new Error("include must be up to 20 file patterns");
   const pinnedRevision = typeof revision === "string" && /^[a-f0-9]{40}$/i.test(revision) ? revision : "main";
   const apiBase = kind === "dataset" ? "datasets" : "models";
   const apiRepo = repo.split("/").map(encodeURIComponent).join("/");
@@ -385,17 +498,19 @@ export async function scanRepoSecurity(repo, kind, env, revision = null) {
   const meta = await fetchJson(`https://huggingface.co/api/${apiBase}/${apiRepo}${revisionPath}?full=true`, env);
   let sec = null;
   if (kind === "model") {
-    sec = await fetchJson(`https://huggingface.co/api/models/${apiRepo}?securityStatus=true`, env).catch(() => null);
+    sec = await fetchJson(`https://huggingface.co/api/models/${apiRepo}?securityStatus=true`, env).catch(orNull);
   }
-  const effectiveRevision = meta.sha || pinnedRevision;
-  if (pinnedRevision !== "main" && meta.sha && meta.sha.toLowerCase() !== pinnedRevision.toLowerCase())
+  if (!/^[a-f0-9]{40}$/i.test(meta.sha || "")) throw new Error("Hub metadata names no commit, so a grade could not be tied to one");
+  const effectiveRevision = meta.sha;
+  if (pinnedRevision !== "main" && meta.sha.toLowerCase() !== pinnedRevision.toLowerCase())
     throw new Error("Hub returned metadata for a different commit than the requested revision");
-  if (sec?.sha && meta.sha && sec.sha.toLowerCase() !== meta.sha.toLowerCase()) sec = null;
+  // The malware-scan status is for the repo's current commit; for any other commit it is no evidence.
+  if (String(sec?.sha || "").toLowerCase() !== meta.sha.toLowerCase()) sec = null;
   let inventory = null;
   const secStatus = sec?.securityRepoStatus || sec;
   if (kind === "model" && secStatus?.scansDone === false && pinnedRevision !== "main") {
     inventory = await fetchJson(`https://huggingface.co/api/models/${apiRepo}/revision/${encodeURIComponent(effectiveRevision)}?blobs=true`, env)
-      .catch(() => null);
+      .catch(orNull);
   }
   const layers = {};
   {
@@ -403,7 +518,7 @@ export async function scanRepoSecurity(repo, kind, env, revision = null) {
     layers.L1_file = { grade: g, evidence: ev, notes };
   }
   if (kind === "model") {
-    const [g, ev, notes] = await scanL2(repo, meta, env, effectiveRevision);
+    const [g, ev, notes] = await scanL2(repo, meta, env, effectiveRevision, include);
     layers.L2_template = { grade: g, evidence: ev, notes };
   }
   {
@@ -415,6 +530,8 @@ export async function scanRepoSecurity(repo, kind, env, revision = null) {
   const grade = GRADE_ORDER[overall];
   return {
     repo, kind, layers, overall: grade, revision: effectiveRevision,
+    // What the grade covers: this commit, limited to these patterns (null = every file). The download gates compare both.
+    scope: { include: include?.length ? include : null },
     recommendation: { A: "clear", B: "clear", C: "review", D: "hold", F: "hold" }[grade],
     honest_limits: "Layers 1-2 are checkable remotely, 3-4 on the host. Layer 5 is a " +
       "provenance grade only: a behavioral backdoor planted in weights during " +
@@ -434,45 +551,60 @@ export async function ensureSecuritySchema(env) {
   secSchemaReady = true;
 }
 
-// Grade up to `limit` ungraded model/dataset picks, newest first. Called after
+// Drop grades that no longer describe what would download: another commit, another include list, or a report from
+// before reports named their scope (those inspected only a repo's first GGUF). The picks are then graded again.
+const clearStaleGrades = env => env.DB.prepare(
+  "UPDATE picks SET sec_grade=NULL, sec_report=NULL, sec_scanned_at=NULL" +
+  " WHERE sec_grade IS NOT NULL AND sec_grade <> 'E' AND kind IN ('model','dataset') AND status IN ('new','approved')" +
+  " AND CASE WHEN json_valid(sec_report) THEN json_type(sec_report, '$.scope') IS NOT 'object'" +
+  "   OR lower(json_extract(sec_report, '$.revision')) IS NOT lower(sha)" +
+  "   OR json_extract(sec_report, '$.scope.include') IS NOT json_extract(extra, '$.include') ELSE 1 END").run();
+
+// Store a grade only while the pick still points at what was scanned; a scan takes seconds and the pick can change.
+const storeGrade = (env, pick, grade, report, revision = null) => env.DB.prepare(
+  "UPDATE picks SET sec_grade=?, sec_report=?, sec_scanned_at=?, sha=COALESCE(sha,?) WHERE id=? AND sha IS ? AND extra IS ?")
+  .bind(grade, JSON.stringify(report), new Date().toISOString(), revision, pick.id, pick.sha ?? null, pick.extra ?? null).run();
+
+// Grade up to `limit` ungraded model/dataset picks, approved ones first. Called after
 // each scout run and from POST /api/picks/scan.
 export async function gradeUnscannedPicks(env, limit = 10) {
   await ensureSecuritySchema(env);
+  await clearStaleGrades(env);
   const rows = (await env.DB.prepare(
-    "SELECT id, kind, repo, sha FROM picks WHERE (sec_grade IS NULL OR (sec_grade = 'E' AND sec_scanned_at < ?))" +
+    "SELECT id, kind, repo, sha, extra FROM picks WHERE (sec_grade IS NULL OR (sec_grade = 'E' AND sec_scanned_at < ?))" +
     " AND kind IN ('model','dataset') AND status IN ('new','approved')" +
     " ORDER BY (status = 'approved') DESC, score DESC LIMIT ?").bind(new Date(Date.now() - ERROR_RETRY_MS).toISOString(), limit).all()).results;
   const out = [];
   for (const r of rows) {
     try {
-      const rep = await scanRepoSecurity(r.repo, r.kind, env, r.sha);
-      await env.DB.prepare("UPDATE picks SET sec_grade=?, sec_report=?, sec_scanned_at=?, sha=COALESCE(sha,?) WHERE id=?")
-        .bind(rep.overall, JSON.stringify(rep), new Date().toISOString(), rep.revision === "main" ? null : rep.revision, r.id).run();
+      const rep = await scanRepoSecurity(r.repo, r.kind, env, r.sha, includeOf(r));
+      await storeGrade(env, r, rep.overall, rep, rep.revision);
       out.push({ id: r.id, grade: rep.overall });
     } catch (e) {
-      await env.DB.prepare("UPDATE picks SET sec_grade=?, sec_report=?, sec_scanned_at=? WHERE id=?")
-        .bind("E", JSON.stringify({ error: String(e).slice(0, 300) }), new Date().toISOString(), r.id).run();
+      await storeGrade(env, r, "E", { error: String(e).slice(0, 300) });
       out.push({ id: r.id, grade: "E", error: String(e).slice(0, 200) });
     }
   }
   return out;
 }
 
-export async function scanSecurityPick(env, { id = null, repo = null, kind = null, revision = null } = {}) {
+export async function scanSecurityPick(env, { id = null, repo = null, kind = null, revision = null, include = undefined } = {}) {
   await ensureSecuritySchema(env);
   let pick = null;
-  if (id) pick = await env.DB.prepare("SELECT id,kind,repo,sha FROM picks WHERE id=?").bind(id).first();
+  if (id) pick = await env.DB.prepare("SELECT id,kind,repo,sha,extra FROM picks WHERE id=?").bind(id).first();
   if (id && !pick) throw new Error("pick not found");
   if (pick) { repo = pick.repo; kind = pick.kind; }
   if (!validSecurityRepoId(repo) || !["model", "dataset"].includes(kind)) throw new Error("valid repo and kind (model|dataset) required");
   if (revision != null && !/^[a-f0-9]{40}$/i.test(String(revision))) throw new Error("revision must be a 40-character Hub commit SHA");
   const requestedRevision = revision || pick?.sha || null;
-  const rep = await scanRepoSecurity(repo, kind, env, requestedRevision);
-  // A revision override is a preflight only: never stamp its grade onto a pick
-  // whose pinned/downloaded revision is different.
-  if (pick && (!revision || revision === pick.sha || !pick.sha)) {
-    await env.DB.prepare("UPDATE picks SET sec_grade=?, sec_report=?, sec_scanned_at=?, sha=COALESCE(sha,?) WHERE id=?")
-      .bind(rep.overall, JSON.stringify(rep), new Date().toISOString(), rep.revision === "main" ? null : rep.revision, id).run();
+  if (!validInclude(include)) throw new Error("include must be up to 20 file patterns");
+  const own = pick ? includeOf(pick) : null;
+  const requestedInclude = include === undefined ? own : include;
+  const rep = await scanRepoSecurity(repo, kind, env, requestedRevision, requestedInclude);
+  // A revision or include override is a preflight only: never stamp its grade onto a pick
+  // that would download something else.
+  if (pick && (!revision || revision === pick.sha || !pick.sha) && includeKey(requestedInclude) === includeKey(own)) {
+    await storeGrade(env, pick, rep.overall, { ...rep, scope: { include: own } }, rep.revision);
   }
   return rep;
 }
@@ -482,13 +614,15 @@ export async function scanSecurityPick(env, { id = null, repo = null, kind = nul
 export function secDownloadOk(pick) {
   if (!["model", "dataset"].includes(pick.kind)) return true;
   if (!(pick.sec_grade === "A" || pick.sec_grade === "B")) return false;
-  return gradedRevision(pick) !== null && gradedRevision(pick) === String(pick.sha || "").toLowerCase();
+  const rep = gradeReport(pick);
+  const rev = typeof rep?.revision === "string" ? rep.revision.toLowerCase() : "";
+  if (!/^[a-f0-9]{40}$/.test(rev) || rev !== String(pick.sha || "").toLowerCase()) return false;
+  // A report without a scope predates per-file checks and does not say what it covered.
+  return !!rep.scope && typeof rep.scope === "object" && includeKey(rep.scope.include) === includeKey(includeOf(pick));
 }
 
-// The commit the stored grade was given for (sec_report.revision), lower-cased, or null.
-export function gradedRevision(pick) {
+function gradeReport(pick) {
   let rep = pick.sec_report;
   if (typeof rep === "string") { try { rep = JSON.parse(rep); } catch { return null; } }
-  const rev = rep && typeof rep.revision === "string" ? rep.revision.toLowerCase() : null;
-  return rev && /^[a-f0-9]{40}$/.test(rev) ? rev : null;
+  return rep && typeof rep === "object" ? rep : null;
 }

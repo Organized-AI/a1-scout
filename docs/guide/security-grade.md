@@ -55,8 +55,12 @@ Treat "A" as "everything verifiable checks out", not "proven safe".
 
 - Worker grades up to 10 ungraded picks after each scout run, approved picks first; the owner can trigger a scan through `POST /api/picks/scan` (`{id}` for one pick, or `{limit}` 1–10).
 - A grade is for one revision. When a pick's pinned commit (`sha`) changes, its grade is cleared and the new revision is graded before it can download. Both gates also check that `sec_report.revision` equals the pinned `sha`.
+- A grade also covers one set of files. `sec_report.scope.include` records the pick's include list (null for the whole repo), and both gates compare it with the pick. Changing the list clears the grade. Reports from before this field inspected only a repo's first GGUF, so they no longer clear anything and are graded again.
+- L2 reads the header of **every** GGUF the download would fetch, and the worst file decides. More than 24 GGUF files, an include list that matches nothing, or a `[..]` pattern is C: narrow the pick with an include list. L1 always looks at the whole repo.
+- A network failure, 429 or 5xx on any request is E (retried), never a lasting C.
+- `POST /api/picks/scan` with `{repo, kind, revision, include}` grades files that are not a pick, without storing anything; the agent uses it before each update.
 - Auto-approve only promotes picks graded A or B.
-- The agent requests only the approved security-clear feed and independently requires A/B, for the pinned revision, before download. Held picks are listed with the run's waiting items. C, D and F model/dataset picks are held; an incomplete Hub scan remains held unless it satisfies the documented B-grade large-safetensors exception above. There is no environment-variable bypass.
+- The agent requests only the approved security-clear feed and independently requires A/B, for the pinned revision and include list, before download. Held picks are listed with the run's waiting items. C, D and F model/dataset picks are held; an incomplete Hub scan remains held unless it satisfies the documented B-grade large-safetensors exception above. There is no environment-variable bypass.
 - Local: `python3 agent/security_scan.py <repo> [--local]` exits 0 clear / 1 review / 2 hold. The `--local` runner/network checks are optional diagnostics and are not currently part of the automated Worker-to-download gate.
 
 ## Deploy order
