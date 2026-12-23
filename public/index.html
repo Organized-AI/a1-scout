@@ -126,6 +126,8 @@ button.chip:hover{border-color:var(--accent)}
 .btn{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:6px 12px;cursor:pointer;font:500 13px "IBM Plex Mono",monospace;white-space:nowrap}
 .btn.go{border-color:var(--accent);color:var(--accent)}
 .btn:hover{background:var(--chip)}
+.secrev{margin-top:8px;font-size:13px}.secrev summary{cursor:pointer;color:var(--mute)}.secrev ul{margin:6px 0;padding-left:18px;overflow-wrap:anywhere}.secrev p{margin:6px 0;color:var(--mute)}.secrev-msg{color:var(--warn)}
+.secheld{padding:10px 0;border-bottom:1px solid var(--line)}
 .gate{max-width:420px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:22px}
 .gate input{width:100%;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-family:"IBM Plex Mono",monospace;margin:10px 0}
 .empty{color:var(--mute);padding:30px 0;text-align:center}
@@ -358,11 +360,12 @@ function gate(msg = "") {
   $("#save").onclick = () => { token = $("#tok").value.trim(); try { localStorage.setItem("a1-scout-token", token); } catch {} load(); };
   gsap.fromTo(".gate", { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: .4, ease: "power2.out", clearProps: "all" });
 }
+let secHeld = [];   // C grades of updates and companion files, which have no pick row
 async function load() {
   // On Scout, its list and counts load alongside (fetchPicks doesn't need `state`); elsewhere they're refetched when Scout opens.
   if (view !== "scout") { scoutPicks = null; pickCounts = null; }
   const scout = view === "scout" ? fetchPicks() : null;
-  [state, picks, catalog] = await Promise.all([call("/api/state"), call("/api/picks"), call("/api/catalog")]);
+  [state, picks, catalog, secHeld] = await Promise.all([call("/api/state"), call("/api/picks"), call("/api/catalog"), call("/api/security/held").catch(() => [])]);
   await scout;
   if (pickCounts) state.counts = { ...pickCounts.by_status };
   render(true);
@@ -818,6 +821,7 @@ function scoutView() {
   <div class="run">${lr ? `Last scan ${new Date(lr.started).toLocaleString()} (${esc(lr.trigger)}): ${lr.candidates} candidates, ${lr.new_picks} new, ${lr.auto_approved} auto-approved${lr.note? " · "+esc(lr.note):""}` : "No scan yet."}
    · <button class="btn" id="scan" style="padding:2px 8px">Scan now</button></div>
   ${updatesBlock(state.updates)}
+  <div id="secheld">${heldBlock(secHeld)}</div>
   <div class="section">What the repos are building</div>
   <div class="themes">${state.themes.slice().sort((a,b)=>b.weight-a.weight).map(t=>`<div class="theme"><div>${esc(t.label)}</div>
     <div class="bar"><i data-w="${t.weight}"></i></div><small>${t.repos.slice(0,6).map(esc).join(" · ")||"no matching repos"}</small></div>`).join("")}</div>
@@ -1042,6 +1046,32 @@ function hubUrl(p) {
 // When it came out on the Hub (papers: published), or the day Scout found it when the Hub date isn't known yet.
 const shortDay = d => { const t = Date.parse(d || ""); return isNaN(t) ? "" : new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); };
 const hubDate = p => p.extra?.created ? ` · ${p.kind === "paper" ? "published" : "released"} ${shortDay(p.extra.created)}` : p.first_seen ? ` · found ${shortDay(p.first_seen)}` : "";
+// A C grade can be cleared after reading why. The grade on screen is what gets cleared: this commit, these files.
+function secReview(p) {
+  if (p.sec_grade !== "C") return null;
+  let r; try { r = typeof p.sec_report === "string" ? JSON.parse(p.sec_report) : p.sec_report; } catch { return null; }
+  return r?.scope && Array.isArray(r.reasons) ? { kind: p.kind, repo: p.repo, revision: r.revision, include: r.scope.include, scanned_at: p.sec_scanned_at, reasons: r.reasons, cleared_at: r.cleared?.at || null } : null;
+}
+function secReviewBlock(r, downloads) {
+  if (!r) return "";
+  const { reasons, cleared_at, ...key } = r;
+  return `<details class="secrev"><summary>${cleared_at ? `Cleared ${esc(new Date(cleared_at).toLocaleString())}` : "Why C, and clear it"}</summary>
+   <ul>${reasons.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+   <p>Covers commit <code>${esc(String(r.revision).slice(0, 7))}</code>, ${r.include?.length ? `files ${esc(r.include.join(", "))}` : "every file in the repo"}. A new commit, other files or new findings need a new review.</p>
+   <button class="btn${cleared_at ? "" : " go"}" data-secclear="${esc(JSON.stringify({ ...key, undo: !!cleared_at }))}">${cleared_at ? "Undo clear" : downloads ? "Clear it: downloads on the next run" : "Clear this version"}</button> <span class="secrev-msg" role="status"></span></details>`;
+}
+const heldBlock = rows => !rows?.length ? "" : `<div class="section">Updates and companion files graded C</div>
+  ${rows.map(r => `<div class="secheld"><b>${esc(r.repo)}</b> <span class="chip ${r.cleared_at ? "st-approved" : "flag"}">security C${r.cleared_at ? " · cleared by you" : ""}</span>${secReviewBlock(r, true)}</div>`).join("")}`;
+function wireClear(root) {
+  root?.querySelectorAll("[data-secclear]").forEach(b => b.onclick = async e => {
+    e.stopPropagation(); b.disabled = true;
+    const msg = b.parentElement.querySelector(".secrev-msg");
+    let r; try { r = await call("/api/security/clear", { method: "POST", body: b.dataset.secclear }); } catch (err) { r = { error: err.message }; }
+    if (!r?.ok) { b.disabled = false; msg.textContent = r?.error || "That didn't work."; return; }
+    secHeld = await call("/api/security/held").catch(() => secHeld);
+    await fetchPicks(); render();
+  });
+}
 function row(p) {
   const approveLabel = p.kind === "collection" ? "Queue items" : "Approve";
   const btns = p.status === "stashed" ? "" : p.status === "approved"
@@ -1052,14 +1082,14 @@ function row(p) {
    <div><div class="repo"><a href="${hubUrl(p)}" target="_blank" rel="noopener">${esc(p.title || p.repo)}</a></div>
    <div class="meta">${KIND_LABEL[p.kind]||p.kind}${p.title?` · ${esc(p.repo)}`:""}${p.kind!=="paper"&&p.kind!=="collection"?` · ${gb(p.size_bytes)}`:""}${hubDate(p)}${p.license?` · ${esc(p.license)}`:""}${p.extra?.sdk?` · ${esc(p.extra.sdk)}`:""}${p.auto?" · auto-approved":""}${p.stash_path?" · "+esc(p.stash_path):""}</div>
    ${p.summary && p.kind!=="model"?`<div class="summ">${esc(p.summary.slice(0,260))}${p.summary.length>260?"…":""}</div>`:""}
-   <div class="chips"><span class="chip st-${p.status}">${p.status}</span>${["model","dataset"].includes(p.kind)&&p.status!=="stashed"?`<span class="chip ${["A","B"].includes(p.sec_grade)?"st-approved":"flag"}">security ${esc(p.sec_grade==="E"?"scan error, retrying":p.sec_grade||"unscanned")}</span>`:""}${p.kind==="model"&&p.size_bytes&&window.MachineFit?(window.MachineFit(p.size_bytes,p.repo).filter(x=>x.fits).map(x=>`<span class="chip">fits ${x.label}</span>`).join("")||'<span class="chip flag">fits none of your Macs</span>'):""}${p.reasons.map(r=>`<span class="chip">${esc(r)}</span>`).join("")}${p.flags.map(f=>`<span class="chip flag">${esc(f)}</span>`).join("")}${p.gated&&!["false","False","null"].includes(String(p.gated))&&p.status!=="stashed"?(()=>{const lic=(a1act?.licenses||{})[p.repo];return lic?.access==="granted"?'<span class="chip st-approved">✓ license accepted</span>':`<a class="chip flag" href="${licUrl(p.repo,p.kind)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="${p.gated==="auto"?"Approved as soon as you accept":"The author reviews each request"}">Accept license first ↗</a>`})():""}</div>
-   ${items}${p.matched_repos.length?`<div class="meta" style="margin-top:6px">For: ${p.matched_repos.map(esc).join(", ")}</div>`:""}</div>
+   <div class="chips"><span class="chip st-${p.status}">${p.status}</span>${["model","dataset"].includes(p.kind)&&p.status!=="stashed"?`<span class="chip ${["A","B"].includes(p.sec_grade)||secReview(p)?.cleared_at?"st-approved":"flag"}">security ${esc(p.sec_grade==="E"?"scan error, retrying":p.sec_grade||"unscanned")}${secReview(p)?.cleared_at?" · cleared by you":""}</span>`:""}${p.kind==="model"&&p.size_bytes&&window.MachineFit?(window.MachineFit(p.size_bytes,p.repo).filter(x=>x.fits).map(x=>`<span class="chip">fits ${x.label}</span>`).join("")||'<span class="chip flag">fits none of your Macs</span>'):""}${p.reasons.map(r=>`<span class="chip">${esc(r)}</span>`).join("")}${p.flags.map(f=>`<span class="chip flag">${esc(f)}</span>`).join("")}${p.gated&&!["false","False","null"].includes(String(p.gated))&&p.status!=="stashed"?(()=>{const lic=(a1act?.licenses||{})[p.repo];return lic?.access==="granted"?'<span class="chip st-approved">✓ license accepted</span>':`<a class="chip flag" href="${licUrl(p.repo,p.kind)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="${p.gated==="auto"?"Approved as soon as you accept":"The author reviews each request"}">Accept license first ↗</a>`})():""}</div>
+   ${p.status==="stashed"?"":secReviewBlock(secReview(p), p.status==="approved")}${items}${p.matched_repos.length?`<div class="meta" style="margin-top:6px">For: ${p.matched_repos.map(esc).join(", ")}</div>`:""}</div>
    <div class="acts">${btns}</div></div>`;
 }
 function wireScout(first) {
   const rm = RM();
   $$(".tabs .tab").forEach(b => b.onclick = () => selectPicks(b.dataset.f, kindFilter, b));
-  wireChips(); wireList();
+  wireChips(); wireList(); wireClear($("#secheld"));
   // A pick added or approved from the search: the list and counts reload, and Bench's all-status list with them.
   HubSearch.wire({ call, onChange: async () => { call("/api/picks").then(r => { if (Array.isArray(r)) picks = r; }).catch(() => {}); if (await fetchPicks()) { paintCounts(); paintList(false); } } });
   $("#scan").onclick = async e => { e.target.textContent = "Scanning…"; await call("/api/scan?trigger=page", { method: "POST" }); await load(); view = "scout"; render(); };
@@ -1076,9 +1106,10 @@ const wireChips = () => { $$("#kchips .kchip").forEach(b => b.onclick = () => se
 // Row buttons, the info card and Show more: re-applied after every list swap, append or row change.
 function wireList() {
   const list = $("#list"); if (!list) return;
+  wireClear(list);
   list.querySelectorAll("[data-act]").forEach(b => b.onclick = e => { e.stopPropagation(); act(b.dataset.id, b.dataset.act, b.closest(".pick")); });
   list.querySelectorAll("[data-pick]").forEach(el => {
-    el.onclick = e => { if (!e.target.closest("button, a")) openPick(el); };
+    el.onclick = e => { if (!e.target.closest("button, a, details")) openPick(el); };
     el.onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target === el) { e.preventDefault(); openPick(el); } };
   });
   const m = list.querySelector("[data-more]"); if (m) m.onclick = () => showMore(m);

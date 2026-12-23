@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { scanRepoSecurity, scanSecurityPick, secDownloadOk, validSecurityRepoId, gradeUnscannedPicks, parseGgufMetadata } from "../src/security.js";
+import { heldReviews, setClearance, scanRepoSecurity, scanSecurityPick, secDownloadOk, validSecurityRepoId, gradeUnscannedPicks, parseGgufMetadata } from "../src/security.js";
 import worker, { upsertPick } from "../src/index.js";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
@@ -412,4 +412,102 @@ test("a preflight for other files is never stored on the pick, nor is a grade fo
   const row = env.DB.raw.prepare("SELECT * FROM picks WHERE id='p'").get();
   assert.equal(row.sec_grade, "B");
   assert.equal(secDownloadOk(row), true);
+});
+
+// ---- clearing a C after review ----
+
+function reviewDb() {
+  const DB = sqliteD1();
+  DB.batch = async list => { DB.raw.exec("BEGIN"); try { const out = []; for (const q of list) out.push(await q.run()); DB.raw.exec("COMMIT"); return out; } catch (e) { DB.raw.exec("ROLLBACK"); throw e; } };
+  return DB;
+}
+const NO_TEMPLATE = { "speech.gguf": gguf(null) };       // a speech model: nothing wrong, but no chat template, so C
+async function heldPick({ status = "new", files = NO_TEMPLATE, include = null } = {}) {
+  const env = { DB: reviewDb(), SCOUT_TOKEN: "test-token", ASSETS: { fetch: async () => new Response("") } };
+  env.DB.raw.prepare("INSERT INTO picks (id,kind,repo,sha,score,status,first_seen,last_seen,extra) VALUES ('model:bartowski/M-GGUF','model','bartowski/M-GGUF',?,1,?,'t','t',?)")
+    .run(SHA, status, JSON.stringify(include ? { include } : {}));
+  const hub = ggufHub(files, { displayed: null });
+  await withFetch(hub.fetch, () => gradeUnscannedPicks(env));
+  const get = () => env.DB.raw.prepare("SELECT * FROM picks").get();
+  return { env, hub, get, seen: (over = {}) => ({ kind: "model", repo: "bartowski/M-GGUF", revision: SHA, include, scanned_at: get().sec_scanned_at, ...over }) };
+}
+
+test("a reviewed C downloads once cleared; clearing does not approve, change the grade, or outlive an undo", async () => {
+  const { env, get, seen } = await heldPick();
+  assert.deepEqual([get().sec_grade, secDownloadOk(get())], ["C", false]);
+  assert.ok(JSON.parse(get().sec_report).reasons.some(r => /^Template: /.test(r)));
+  assert.equal((await setClearance(env, seen())).ok, true);
+  assert.deepEqual([get().sec_grade, get().status, secDownloadOk(get())], ["C", "new", true]);
+  assert.equal((await setClearance(env, seen({ undo: true }))).cleared_at, null);
+  assert.equal(secDownloadOk(get()), false);
+  assert.deepEqual(await heldReviews(env), [], "a pick is reviewed on its own row");
+});
+
+test("only a C on screen can be cleared: not D or F, not another commit, other files or an older scan", async () => {
+  const bad = await heldPick({ files: { "a.gguf": gguf(EVIL) } });
+  assert.equal(bad.get().sec_grade, "F");
+  assert.equal(await setClearance(bad.env, bad.seen()), null);
+  const { env, get, seen } = await heldPick();
+  for (const over of [{ revision: "b".repeat(40) }, { include: ["speech.gguf"] }, { scanned_at: "earlier" }, { kind: "dataset" }])
+    assert.equal(await setClearance(env, seen(over)), null, JSON.stringify(over));
+  for (const over of [{ include: "x" }, { repo: "../x" }, { revision: "main" }, { undo: "yes" }, { scanned_at: undefined }])
+    await assert.rejects(setClearance(env, seen(over)), undefined, JSON.stringify(over));
+  assert.equal(secDownloadOk(get()), false);
+});
+
+test("the gate accepts a clearance only on a C, for the same commit and files", () => {
+  const row = (grade, cleared, extra = {}) => ({ kind: "model", sec_grade: grade, sha: SHA, extra, sec_report: JSON.stringify({ overall: grade, revision: SHA, scope: { include: extra.include || null }, cleared }) });
+  const ok = { grade: "C", revision: SHA, include: null };
+  assert.equal(secDownloadOk(row("C", ok)), true);
+  for (const g of ["D", "E", "F", null]) assert.equal(secDownloadOk(row(g, ok)), false, String(g));
+  for (const c of [undefined, true, {}, { grade: "C", revision: SHA }, { ...ok, revision: "b".repeat(40) }, { ...ok, include: ["a"] }])
+    assert.equal(secDownloadOk(row("C", c)), false, JSON.stringify(c));
+});
+
+test("a rescan with the same findings keeps the clearance; new findings, a new commit or other files drop it", async () => {
+  const { env, hub, get, seen } = await heldPick({ status: "approved" });
+  await setClearance(env, seen());
+  await withFetch(hub.fetch, () => scanSecurityPick(env, { id: get().id }));
+  assert.equal(secDownloadOk(get()), true, "same commit, files and findings");
+  const worse = ggufHub({ ...NO_TEMPLATE, "extra.pt": 404 }, { displayed: null });
+  await withFetch(worse.fetch, () => scanSecurityPick(env, { id: get().id }));
+  assert.deepEqual([get().sec_grade, secDownloadOk(get())], ["C", false], "pickle warning is a new reason");
+  await withFetch(hub.fetch, () => scanSecurityPick(env, { id: get().id }));
+  assert.equal(secDownloadOk(get()), false, "and the old clearance does not come back");
+  await setClearance(env, seen());
+  await upsertPick(env, { id: get().id, kind: "model", repo: "bartowski/M-GGUF", sha: SHA, theme: "t", extra: { include: ["speech.gguf"] } }, 1, [], [], [], "t", "new", true).run();
+  assert.deepEqual([get().sec_grade, secDownloadOk(get())], [null, false]);
+});
+
+test("an update graded C waits for review, then its preflight passes; a newer commit needs its own", async () => {
+  const env = { DB: reviewDb() }, hub = ggufHub(NO_TEMPLATE, { displayed: null });
+  const ask = () => withFetch(hub.fetch, () => scanSecurityPick(env, { repo: "bartowski/M-GGUF", kind: "model", revision: SHA, include: ["speech.gguf"] }));
+  assert.equal((await ask()).cleared, undefined);
+  const [held] = await heldReviews(env);
+  await ask();
+  assert.deepEqual(await heldReviews(env), [held], "asking again keeps what the reviewer has on screen");
+  assert.deepEqual([held.revision, held.include, held.cleared_at], [SHA, ["speech.gguf"], null]);
+  const { reasons, cleared_at, ...key } = held;
+  assert.equal((await setClearance(env, key)).ok, true);
+  const rep = await ask();
+  assert.deepEqual([rep.overall, rep.cleared.revision, rep.cleared.include], ["C", SHA, ["speech.gguf"]]);
+  await setClearance(env, { ...key, undo: true });
+  assert.equal((await ask()).cleared, undefined);
+});
+
+test("clearing takes a signed-in browser on this site; the agent's token is refused", async () => {
+  const { env, get, seen } = await heldPick();
+  const login = await worker.fetch(new Request("https://x/login", { method: "POST", body: new URLSearchParams({ token: "test-token" }) }), env);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const post = headers => worker.fetch(new Request("https://x/api/security/clear", { method: "POST", headers, body: JSON.stringify(seen()) }), env);
+  assert.equal((await post({})).status, 401);
+  assert.equal((await post({ authorization: "Bearer test-token" })).status, 403);
+  assert.equal((await post({ cookie, origin: "https://evil.example" })).status, 403);
+  assert.equal(secDownloadOk(get()), false);
+  assert.equal((await post({ cookie, origin: "https://x", authorization: "Bearer test-token" })).status, 200);
+  assert.equal(secDownloadOk(get()), true);
+  assert.equal((await worker.fetch(new Request("https://x/api/security/held"), env)).status, 401);
+  env.DB.raw.exec("UPDATE picks SET sec_scanned_at='later', sec_report=json_remove(sec_report,'$.cleared')"); env.DB.raw.exec("DELETE FROM sec_reviews");
+  const stale = await worker.fetch(new Request("https://x/api/security/clear", { method: "POST", headers: { cookie }, body: JSON.stringify(seen({ scanned_at: "earlier" })) }), env);
+  assert.equal(stale.status, 409);
 });

@@ -541,6 +541,85 @@ export async function scanRepoSecurity(repo, kind, env, revision = null, include
 
 // --- D1 integration ----------------------------------------------------------
 
+// --- clearing a C after review -----------------------------------------------
+// A person can clear a C, never a D, F or E. The clearance holds for one commit, one include list and the reasons that
+// were on screen; anything else is a new review. It never approves a pick, and the grade stays C.
+
+// Why a report is C, in words: what the reviewer reads, and what a later scan must still match.
+function reviewReasons(rep) {
+  const out = [];
+  for (const [layer, l] of Object.entries(rep.layers)) {
+    if (l.grade !== "C") continue;
+    const name = { L1_file: "Files", L2_template: "Template", L5_provenance: "Publisher" }[layer] || layer;
+    const found = [...(l.notes || []), ...(l.evidence?.findings || []).map(f => `${f.file ? f.file + ": " : ""}${f.why}${f.match ? ` (${f.match})` : ""}`)];
+    if (layer === "L5_provenance" && l.evidence?.assessment) found.unshift(l.evidence.assessment);
+    for (const why of found.length ? found : ["graded C"]) out.push(`${name}: ${why}`);
+  }
+  return out;
+}
+
+const REVIEW_KEY = "kind=? AND repo=? AND revision=? AND files=?";
+const reviewKey = r => [r.kind, r.repo, r.revision.toLowerCase(), includeKey(r.scope.include)];
+const clearedMark = (rep, at) => ({ grade: "C", revision: rep.revision, include: rep.scope.include, at });
+
+// Attach a standing clearance to a fresh C report. `preflight` scans (updates, companion files) have no pick row to
+// show on the dashboard, so their C is kept here for review.
+async function withClearance(env, rep, preflight = false) {
+  const key = reviewKey(rep);
+  const drop = () => env.DB.prepare(`DELETE FROM sec_reviews WHERE ${REVIEW_KEY}`).bind(...key).run();
+  const row = await env.DB.prepare(`SELECT reasons, cleared_at FROM sec_reviews WHERE ${REVIEW_KEY}`).bind(...key).first();
+  if (rep.overall !== "C") { if (row) await drop(); return rep; }
+  rep.reasons = reviewReasons(rep);
+  const same = row?.reasons === JSON.stringify(rep.reasons);
+  if (same && row.cleared_at) return { ...rep, cleared: clearedMark(rep, row.cleared_at) };
+  if (row && !same) await drop();
+  if (preflight && !same) {
+    // An older commit of the same files still waiting for review is moot once a newer one is asked about.
+    await env.DB.prepare("DELETE FROM sec_reviews WHERE kind=? AND repo=? AND files=? AND cleared_at IS NULL AND origin='preflight'")
+      .bind(key[0], key[1], key[3]).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO sec_reviews (kind,repo,revision,files,origin,reasons,report,scanned_at) VALUES (?,?,?,?,'preflight',?,?,?)")
+      .bind(...key, JSON.stringify(rep.reasons), JSON.stringify(rep), new Date().toISOString()).run();
+  }
+  return rep;
+}
+
+// Clear (or, with undo, un-clear) the C the reviewer was looking at: `scanned_at` must be the one on screen.
+export async function setClearance(env, { kind, repo, revision, include = null, scanned_at, undo = false } = {}) {
+  await ensureSecuritySchema(env);
+  if (!["model", "dataset"].includes(kind) || !validSecurityRepoId(repo) || !/^[a-f0-9]{40}$/i.test(String(revision || "")) ||
+      !validInclude(include) || typeof scanned_at !== "string" || typeof undo !== "boolean")
+    throw new Error("kind, repo, revision, include and scanned_at of the reviewed grade are required");
+  const want = { kind, repo, revision, scope: { include } }, key = reviewKey(want);
+  const covers = rep => rep?.overall === "C" && Array.isArray(rep.reasons) && rep.scope && String(rep.revision).toLowerCase() === key[2] && includeKey(rep.scope.include) === key[3];
+  const pick = await env.DB.prepare("SELECT id,sha,sec_grade,sec_report,sec_scanned_at FROM picks WHERE kind=? AND repo=?").bind(kind, repo).first();
+  const pickRep = pick?.sec_grade === "C" ? gradeReport(pick) : null;
+  const row = await env.DB.prepare(`SELECT report, scanned_at FROM sec_reviews WHERE ${REVIEW_KEY}`).bind(...key).first();
+  const rep = covers(pickRep) && pick.sec_scanned_at === scanned_at ? pickRep
+    : row && row.scanned_at === scanned_at ? gradeReport({ sec_report: row.report }) : null;
+  if (!covers(rep)) return null;
+  const { cleared: _was, ...plain } = rep, reasons = JSON.stringify(rep.reasons), at = undo ? null : new Date().toISOString();
+  const stmts = [env.DB.prepare(`INSERT INTO sec_reviews (kind,repo,revision,files,origin,reasons,report,scanned_at,cleared_at) VALUES (?,?,?,?,'pick',?,?,?,?)
+    ON CONFLICT(kind,repo,revision,files) DO UPDATE SET reasons=excluded.reasons, report=excluded.report, cleared_at=excluded.cleared_at`)
+    .bind(...key, reasons, JSON.stringify(plain), scanned_at, at)];
+  // The pick's own report carries the mark, so its next scan, new commit or new include list drops it with the report.
+  if (covers(pickRep) && JSON.stringify(pickRep.reasons) === reasons) {
+    const { cleared: _old, ...own } = pickRep;
+    stmts.push(env.DB.prepare("UPDATE picks SET sec_report=? WHERE id=? AND sec_report IS ?")
+      .bind(JSON.stringify(at ? { ...own, cleared: clearedMark(own, at) } : own), pick.id, pick.sec_report));
+  }
+  await env.DB.batch(stmts);
+  return { ok: true, kind, repo, revision: key[2], include, cleared_at: at };
+}
+
+// C grades with no pick row to show them: updates and companion files. Cleared ones stay a week, for undo.
+export async function heldReviews(env) {
+  await ensureSecuritySchema(env);
+  const rows = (await env.DB.prepare(`SELECT kind, repo, revision, files, reasons, scanned_at, cleared_at FROM sec_reviews
+    WHERE origin='preflight' AND (cleared_at IS NULL OR cleared_at > ?) ORDER BY cleared_at IS NOT NULL, scanned_at DESC LIMIT 50`)
+    .bind(new Date(Date.now() - 7 * 86400e3).toISOString()).all()).results;
+  return rows.map(({ files, reasons, ...r }) => ({ ...r, include: JSON.parse(files), reasons: JSON.parse(reasons) }));
+}
+
 let secSchemaReady = false;
 export async function ensureSecuritySchema(env) {
   if (secSchemaReady) return;
@@ -548,6 +627,9 @@ export async function ensureSecuritySchema(env) {
     await env.DB.prepare(`ALTER TABLE picks ADD COLUMN ${col}`).run()
       .catch(e => { if (!/duplicate column/i.test(String(e))) throw e; });
   }
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sec_reviews (kind TEXT NOT NULL, repo TEXT NOT NULL, revision TEXT NOT NULL, files TEXT NOT NULL,
+    origin TEXT NOT NULL, reasons TEXT NOT NULL, report TEXT NOT NULL, scanned_at TEXT NOT NULL, cleared_at TEXT,
+    PRIMARY KEY (kind, repo, revision, files))`).run();
   secSchemaReady = true;
 }
 
@@ -577,7 +659,7 @@ export async function gradeUnscannedPicks(env, limit = 10) {
   const out = [];
   for (const r of rows) {
     try {
-      const rep = await scanRepoSecurity(r.repo, r.kind, env, r.sha, includeOf(r));
+      const rep = await withClearance(env, await scanRepoSecurity(r.repo, r.kind, env, r.sha, includeOf(r)));
       await storeGrade(env, r, rep.overall, rep, rep.revision);
       out.push({ id: r.id, grade: rep.overall });
     } catch (e) {
@@ -600,25 +682,31 @@ export async function scanSecurityPick(env, { id = null, repo = null, kind = nul
   if (!validInclude(include)) throw new Error("include must be up to 20 file patterns");
   const own = pick ? includeOf(pick) : null;
   const requestedInclude = include === undefined ? own : include;
-  const rep = await scanRepoSecurity(repo, kind, env, requestedRevision, requestedInclude);
+  const scanned = await scanRepoSecurity(repo, kind, env, requestedRevision, requestedInclude);
   // A revision or include override is a preflight only: never stamp its grade onto a pick
   // that would download something else.
-  if (pick && (!revision || revision === pick.sha || !pick.sha) && includeKey(requestedInclude) === includeKey(own)) {
+  const forPick = pick && (!revision || revision === pick.sha || !pick.sha) && includeKey(requestedInclude) === includeKey(own);
+  const rep = await withClearance(env, scanned, !forPick);
+  if (forPick) {
     await storeGrade(env, pick, rep.overall, { ...rep, scope: { include: own } }, rep.revision);
   }
   return rep;
 }
 
-// Hard download gate. Only A/B model and dataset grades pass; no environment
-// override may turn missing, C, D, or F into a downloadable pick.
+// Hard download gate. Only an A or B, or a C a person cleared for this commit and these files, passes; no environment
+// override may turn a missing grade, C, D, or F into a downloadable pick.
 export function secDownloadOk(pick) {
   if (!["model", "dataset"].includes(pick.kind)) return true;
-  if (!(pick.sec_grade === "A" || pick.sec_grade === "B")) return false;
+  if (!["A", "B", "C"].includes(pick.sec_grade)) return false;
   const rep = gradeReport(pick);
   const rev = typeof rep?.revision === "string" ? rep.revision.toLowerCase() : "";
   if (!/^[a-f0-9]{40}$/.test(rev) || rev !== String(pick.sha || "").toLowerCase()) return false;
   // A report without a scope predates per-file checks and does not say what it covered.
-  return !!rep.scope && typeof rep.scope === "object" && includeKey(rep.scope.include) === includeKey(includeOf(pick));
+  const files = includeKey(includeOf(pick));
+  if (!rep.scope || typeof rep.scope !== "object" || includeKey(rep.scope.include) !== files) return false;
+  if (pick.sec_grade !== "C") return true;
+  const c = rep.cleared;
+  return !!c && c.grade === "C" && "include" in c && String(c.revision).toLowerCase() === rev && includeKey(c.include) === files;
 }
 
 function gradeReport(pick) {

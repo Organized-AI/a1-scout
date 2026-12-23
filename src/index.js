@@ -4,7 +4,7 @@ import { speedApi } from "./speed.js";
 import { recordSpeedCheck } from "./speed-checks.js";
 import { sessionsApi, sessionOrders, sessionAlerts, workIndex, workBoost } from "./sessions.js";
 import { hubSearch, hubFiles, fillDates, RECENT_ORDER } from "./hub.js";
-import { ensureSecuritySchema, gradeUnscannedPicks, scanSecurityPick, secDownloadOk, validSecurityRepoId } from "./security.js";
+import { ensureSecuritySchema, gradeUnscannedPicks, heldReviews, scanSecurityPick, secDownloadOk, setClearance, validSecurityRepoId } from "./security.js";
 // a1-scout: weekly Hugging Face scout for the Organized-AI repos.
 // Scores models, datasets, Spaces, papers and collections against what the org is
 // actually building, stores picks in D1, serves them to the Mac agent that fills the
@@ -829,6 +829,19 @@ async function api(req, env, url, ctx) {
     } catch (e) {
       return json({ ok: false, error: String(e).slice(0, 250) }, 400);
     }
+  }
+
+  if (p === "/api/security/held" && req.method === "GET") return json(await heldReviews(env));
+  if (p === "/api/security/clear" && req.method === "POST") {
+    // A person's decision: it takes a signed-in browser on this site. SCOUT_TOKEN alone (the Mac agent, scripts) is refused.
+    const origin = req.headers.get("origin");
+    if ((origin && origin !== url.origin) || !(await sessionOk(req, env) || await accessOk(req, env)))
+      return json({ error: "clear a grade from the signed-in dashboard" }, 403);
+    const b = await req.json().catch(() => null);
+    try {
+      const r = await setClearance(env, b || {});
+      return r ? json(r) : json({ error: "that grade changed since you opened it; reload and review it again" }, 409);
+    } catch (e) { return json({ error: String(e.message || e).slice(0, 250) }, 400); }
   }
 
   if (p === "/api/state" && req.method === "GET") {
