@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct OwnerLogin: View {
     let store: RAMStore
@@ -20,7 +19,7 @@ struct OwnerLogin: View {
             Text("Your key stays in memory. Lock when finished. After five minutes away, you’ll need to unlock again.")
                 .font(.footnote).foregroundStyle(.secondary)
         }.card()
-        Label("Write offers here and send them yourself in Messenger. Paste seller replies to keep the thread up to date.", systemImage: "bubble.left.and.bubble.right")
+        Label("Open the Marketplace inbox here to read and send messages on Facebook. Record replies privately for offer suggestions.", systemImage: "bubble.left.and.bubble.right")
             .font(.callout).foregroundStyle(.secondary)
     }
 }
@@ -28,9 +27,10 @@ struct OwnerLogin: View {
 struct NegotiationList: View {
     let store: RAMStore
     @Binding var selected: String?
-    let new: () -> Void
+    let start: (ListingSeed?) -> Void
     var body: some View {
-        Button(action: new) { Label("Add Marketplace listing", systemImage: "plus") }.buttonStyle(ActionButton())
+        MarketplaceButton("Marketplace inbox", url: MarketLink.inbox) { start(ListingSeed(link: $0)) }
+        Button { start(nil) } label: { Label("Add Marketplace listing", systemImage: "plus") }.buttonStyle(ActionButton())
         if let issue = store.issue { Text(issue).foregroundStyle(.orange) }
         if store.threads.isEmpty {
             ContentUnavailableView("No conversations yet", systemImage: "bubble.left.and.bubble.right",
@@ -58,7 +58,7 @@ struct NegotiationList: View {
 
 struct NewNegotiation: View {
     let store: RAMStore
-    let seed: Deal?
+    let seed: ListingSeed?
     let opened: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
@@ -111,7 +111,7 @@ struct NewNegotiation: View {
         .interactiveDismissDisabled(store.working)
         .onAppear {
             store.issue = nil
-            link = seed?.link?.absoluteString ?? ""
+            link = seed?.link.absoluteString ?? ""
             title = seed?.title ?? ""
             if let price = seed?.price { asking = String(format: "%.0f", price) }
         }
@@ -134,10 +134,7 @@ struct NegotiationDetail: View {
     @State private var savedDraft: Negotiation.Line?
     @State private var reply = ""
     @State private var amount = ""
-    @State private var threadURL = ""
     @State private var confirmSent = false
-    @State private var copied = false
-    @Environment(\.openURL) private var openURL
 
     var body: some View {
         ScrollView {
@@ -170,7 +167,7 @@ struct NegotiationDetail: View {
                         }.card()
                     }
                 }.padding(16).frame(maxWidth: 650)
-                .confirmationDialog("Did you send this exact message in Messenger?", isPresented: $confirmSent, titleVisibility: .visible) {
+                .confirmationDialog("Did you send this exact message on Facebook?", isPresented: $confirmSent, titleVisibility: .visible) {
                     Button("Yes, record as sent") {
                         let record = savedDraft
                         let input = record?.text == draft && record?.messageId != nil
@@ -194,7 +191,6 @@ struct NegotiationDetail: View {
         .overlay(alignment: .top) {
             if store.working { ProgressView().padding(12).background(.regularMaterial, in: Capsule()) }
         }
-        .onChange(of: draft) { _, _ in copied = false }
     }
 
     func overview(_ thread: Negotiation) -> some View {
@@ -219,7 +215,7 @@ struct NegotiationDetail: View {
                     }
                 }
             }
-            if let url = thread.listing { Link("Check listing on Facebook ↗", destination: url) }
+            if let url = thread.listing { MarketplaceButton("View listing and messages", url: url) }
         }.card()
     }
 
@@ -248,24 +244,13 @@ struct NegotiationDetail: View {
             Text("Your message").eyebrow()
             TextField("Write or edit your offer", text: $draft, axis: .vertical)
                 .lineLimit(3...10).padding(12).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
-            TextField("Messenger thread URL (optional)", text: $threadURL)
-                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().font(.callout)
-            let chat = MarketLink.conversation(threadURL)
-            if !threadURL.isEmpty && chat == nil {
-                Text("Use a numeric messenger.com/t/… or facebook.com/messages/t/… link.").font(.footnote).foregroundStyle(.orange)
-            }
             let invalid = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.utf16.count > 2000 || !thread.permits(kind)
-            Button {
-                guard let destination = chat ?? thread.listing else { return }
-                UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: draft]],
-                    options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
-                copied = true
-                openURL(destination)
-            } label: {
-                Label(chat == nil ? "Copy & open Facebook" : "Copy & open Messenger", systemImage: "doc.on.doc")
-            }.buttonStyle(ActionButton()).disabled(invalid || (!threadURL.isEmpty && chat == nil))
-            Text(copied ? "Copied. Paste and send in Messenger, then return here to record it." :
-                 "Verify the seller, listing and price before sending. Only your draft is copied.").font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let listing = thread.listing {
+                MarketplaceButton("Review offer on Facebook", url: thread.offer == nil ? listing : MarketLink.inbox,
+                                  draft: draft, listing: listing).disabled(invalid)
+            }
+            Text("Use Copy offer in the Facebook panel. Verify the seller, paste and send there. Record only messages you sent.")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if draft.utf16.count > 2000 {
                 Text("Shorten your message to 2,000 characters.").font(.footnote).foregroundStyle(.orange)
             }

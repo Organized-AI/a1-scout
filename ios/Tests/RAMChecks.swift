@@ -9,6 +9,18 @@ func checkRAM() throws {
     precondition(MarketLink.conversation("https://www.facebook.com/messages/t/987654321/?tracking=id")?.absoluteString == "https://www.messenger.com/t/987654321/")
     precondition(MarketLink.conversation("https://messenger.com/t/123456789/other") == nil)
 
+    for page in [MarketLink.inbox, MarketLink.messages, MarketLink.browse, URL(string: url)!] {
+        precondition(MarketLink.webDestination(page) == page)
+    }
+    let chat = URL(string: "https://www.messenger.com/t/987654321/?tracking=id")
+    precondition(MarketLink.webDestination(chat)?.absoluteString == "https://www.facebook.com/messages/t/987654321/")
+    for blocked in ["fb-messenger://thread/123456789", "fb://marketplace", "itms-apps://apps.apple.com/",
+                    "https://facebook.com.example.com/", "https://www.facebook.com@other.example/",
+                    "https://name@facebook.com/", "https://www.facebook.com:8080/",
+                    "https://www.messenger.com/login", "http://facebook.com/", "javascript:void(0)"] {
+        precondition(MarketLink.webDestination(URL(string: blocked)) == nil)
+    }
+
     let limits = Limits(opening: 950, counter1: 1000, final: 1100, walkAway: 1150)
     precondition(!Limits(opening: 950, counter1: 900, final: 1100, walkAway: 1150).valid)
     precondition(ListingInput(url, title: "Mac", asking: 800, ladder: limits) == nil)

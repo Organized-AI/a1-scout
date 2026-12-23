@@ -5,13 +5,20 @@ func dollars(_ value: Double) -> String {
     value.formatted(.currency(code: "USD").precision(.fractionLength(0)))
 }
 
+struct ListingSeed {
+    let link: URL
+    var title: String?
+    var price: Double?
+}
+
 struct RAMHome: View {
     var standalone = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var store = RAMStore()
+    @State private var facebook = MarketplaceSession()
     @State private var offers = false
-    @State private var seed: Deal?
+    @State private var seed: ListingSeed?
     @State private var showNew = false
     @State private var waitingForLogin = false
     @State private var selected: String?
@@ -27,7 +34,7 @@ struct RAMHome: View {
                     }.pickerStyle(.segmented)
                     if offers {
                         if store.unlocked {
-                            NegotiationList(store: store, selected: $selected) { start(nil) }
+                            NegotiationList(store: store, selected: $selected, start: start)
                                 .sheet(isPresented: $showNew) {
                                     NewNegotiation(store: store, seed: seed) { id in
                                         showNew = false
@@ -62,10 +69,11 @@ struct RAMHome: View {
                 if offers { await store.unlock() } else { await store.refresh() }
             }
         }
+        .environment(facebook)
         .tint(.gold)
         .task { if store.feed == nil { await store.refresh() } }
         .onChange(of: store.unlocked) { _, value in
-            if !value { selected = nil; showNew = false; waitingForLogin = false }
+            if !value { facebook.end(); selected = nil; showNew = false; waitingForLogin = false }
             else if waitingForLogin { waitingForLogin = false; resumeListing() }
         }
         .onChange(of: offers) { _, value in
@@ -91,9 +99,10 @@ struct RAMHome: View {
         selected = nil
         showNew = false
         seed = nil
+        if !store.unlocked { facebook.end() }
         store.lock()
     }
-    func start(_ listing: Deal?) {
+    func start(_ listing: ListingSeed?) {
         seed = listing
         offers = true
         if store.unlocked { resumeListing() } else { waitingForLogin = true }
@@ -109,7 +118,7 @@ struct RAMHome: View {
 
 struct MarketPanel: View {
     let store: RAMStore
-    let start: (Deal?) -> Void
+    let start: (ListingSeed?) -> Void
     @State private var search = ""
     @State private var facebookOnly = false
     @State private var selected: Deal?
@@ -124,6 +133,7 @@ struct MarketPanel: View {
             }.padding(.horizontal, 16)
         }.buttonStyle(ActionButton(primary: false))
             .sheet(isPresented: $compare) { PriceLookup() }
+        MarketplaceButton("Marketplace inbox", url: MarketLink.inbox) { start(ListingSeed(link: $0)) }
         if let error = store.marketError {
             Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
         }
@@ -183,7 +193,7 @@ struct MarketPanel: View {
                 if let selectedDeal = selected {
                     DealDetail(deal: selectedDeal) { deal in
                         selected = nil
-                        start(deal)
+                        if let link = deal.link { start(ListingSeed(link: link, title: deal.title, price: deal.price)) }
                     }
                 }
             }
@@ -253,7 +263,11 @@ struct DealDetail: View {
                         Label(flag, systemImage: "info.circle").font(.callout)
                     }
                     if let link = deal.link {
-                        Link(destination: link) { Label("Open listing", systemImage: "arrow.up.right.square") }.buttonStyle(ActionButton(primary: false))
+                        if deal.isFacebook || MarketLink.allowsWebPage(link) {
+                            MarketplaceButton("View listing", url: link)
+                        } else {
+                            Link(destination: link) { Label("Open listing", systemImage: "arrow.up.right.square") }.buttonStyle(ActionButton(primary: false))
+                        }
                         if deal.isFacebook && deal.available {
                             Button("Negotiate") { start(deal) }.buttonStyle(ActionButton())
                         }

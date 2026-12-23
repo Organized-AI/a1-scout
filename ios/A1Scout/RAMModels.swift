@@ -1,6 +1,22 @@
 import Foundation
 
 enum MarketLink {
+    static let inbox = URL(string: "https://www.facebook.com/marketplace/inbox/")!
+    static let browse = URL(string: "https://www.facebook.com/marketplace/")!
+    static let messages = URL(string: "https://www.facebook.com/messages/")!
+
+    static func allowsWebPage(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, let host = url.host?.lowercased() else { return false }
+        return ["facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com"].contains(host)
+    }
+
+    static func webDestination(_ url: URL?) -> URL? {
+        if allowsWebPage(url) { return url }
+        guard let url, let thread = conversation(url.absoluteString) else { return nil }
+        return messages.appending(path: "t").appending(path: thread.lastPathComponent, directoryHint: .isDirectory)
+    }
+
     private static func match(_ raw: String, pattern: String) -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
