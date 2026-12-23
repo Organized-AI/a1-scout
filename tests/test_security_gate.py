@@ -1,6 +1,7 @@
 """Scout agent must independently enforce the security grade before downloads."""
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +16,7 @@ SHA = "a" * 40
 def graded(kind, grade, repo="o/r", sha=SHA):
     """A pick graded for the revision it is pinned to."""
     return {"kind": kind, "repo": repo, "sec_grade": grade, "sha": sha, "size_bytes": 5,
-            "sec_report": json.dumps({"overall": grade, "revision": sha})}
+            "sec_report": json.dumps({"overall": grade, "revision": sha, "scope": {"include": None}})}
 
 
 class ScoutSecurityGateTests(unittest.TestCase):
@@ -58,10 +59,67 @@ class ScoutSecurityGateTests(unittest.TestCase):
         plan = {"repo": "Qwen/Qwen4-35B-A3B", "kind": "model", "path": "models/hf/Qwen4-35B-A3B",
                 "revision": "1" * 40, "new": "2" * 40, "changed": ["model.safetensors"],
                 "download_bytes": 10, "total_bytes": 10, "new_tree": {}}
-        with patch.object(A, "api", return_value={"overall": "C"}) as scan:
+        with patch.object(A, "api", return_value={"overall": "C"}) as scan, patch.object(A, "hf_download") as dl:
             self.assertEqual(A.apply_update(plan, report, 0, 100, 0), 0)
         scan.assert_called_once()
         self.assertIn("security grade C", report["waiting"][0]["why"])
+        dl.assert_not_called()
+
+    def test_a_grade_for_other_files_does_not_clear(self):
+        def pick(scope, include=None):
+            rep = {"revision": SHA, **({} if scope is Ellipsis else {"scope": scope})}
+            return {"kind": "model", "sec_grade": "A", "sha": SHA, "extra": {"include": include} if include else {},
+                    "sec_report": json.dumps(rep)}
+        self.assertFalse(A.security_clear(pick(...)))                 # graded before reports named their files
+        self.assertFalse(A.security_clear(pick({})))
+        self.assertFalse(A.security_clear(pick({"include": ["a.gguf"]})))
+        self.assertFalse(A.security_clear(pick({"include": None}, ["a.gguf"])))
+        self.assertFalse(A.security_clear(pick({"include": ["a.gguf"]}, ["b.gguf"])))
+        self.assertFalse(A.security_clear(pick({"include": "a.gguf"}, ["a.gguf"])))
+        self.assertTrue(A.security_clear(pick({"include": ["b", "a"]}, ["a", "b"])))
+
+    def test_preflight_clears_only_the_revision_and_files_it_asked_about(self):
+        new, inc = "2" * 40, ["q4.gguf"]
+        good = {"repo": "o/r", "kind": "model", "overall": "B", "revision": new, "scope": {"include": inc}}
+        def ask(rep, revision=new):
+            with patch.object(A, "api", return_value=rep) as call:
+                return A.security_preflight("o/r", "model", revision, inc), call
+        held, call = ask(good)
+        self.assertIsNone(held)
+        self.assertEqual(call.call_args.args[2], {"repo": "o/r", "kind": "model", "revision": new, "include": inc})
+        for bad in ({"revision": SHA}, {"scope": {"include": None}}, {"scope": None}, {"repo": "o/x"}, {"kind": "dataset"},
+                    {"overall": "C"}, {"overall": None}):
+            with self.subTest(bad=bad):
+                self.assertIn("held for review", ask({**good, **bad})[0])
+        self.assertIn("held for review", ask([])[0])
+        held, call = ask(good, "main")
+        self.assertIn("no exact revision", held)
+        call.assert_not_called()
+        with patch.object(A, "api", side_effect=OSError("down")):
+            self.assertIn("unavailable", A.security_preflight("o/r", "model", new, inc))
+
+    def test_a_cleared_update_keeps_its_include_list_in_the_new_pin(self):
+        new, inc = "2" * 40, ["q4.gguf"]
+        with tempfile.TemporaryDirectory() as tmp:
+            stash = Path(tmp).resolve() / "stash"
+            old = stash / "models/hf/m"; old.mkdir(parents=True); (old / "q4.gguf").write_bytes(b"old")
+            (stash / "manifests").mkdir()
+            plan = {"repo": "o/r", "kind": "model", "path": "models/hf/m", "revision": SHA, "new": new, "include": inc,
+                    "changed": ["q4.gguf"], "download_bytes": 3, "total_bytes": 3, "new_tree": {"q4.gguf": ("x", 3)}}
+            rep = {"repo": "o/r", "kind": "model", "overall": "B", "revision": new, "scope": {"include": inc}}
+            def download(args, dest, total):
+                self.assertEqual(args[args.index("--revision") + 1], new)
+                self.assertEqual(args[args.index("--include") + 1], "q4.gguf")
+                (dest / "q4.gguf").write_bytes(b"new")
+                return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            report = {"waiting": [], "updated": []}
+            with patch.object(A, "STASH", stash), patch.object(A, "api", return_value=rep), patch.object(A, "log"), \
+                 patch.object(A, "activity"), patch.object(A, "free_bytes", return_value=1e12), \
+                 patch.object(A, "keep_awake", side_effect=lambda x: x), patch.object(A, "hf_download", side_effect=download):
+                self.assertEqual(A.apply_update(plan, report, 0, 100, 0), 3)
+            self.assertEqual(report["waiting"], [])
+            pins = json.loads((stash / "manifests/scout-pins.json").read_text())
+            self.assertEqual((pins[-1]["revision"], pins[-1]["include"]), (new, inc))
 
 
 if __name__ == "__main__":

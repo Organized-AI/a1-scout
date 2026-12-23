@@ -13,16 +13,20 @@ is downloaded:
                   backdoors in weights are NOT detectable by scanning; this
                   layer grades provenance confidence only, and says so.
 
-Stdlib only. No weights are downloaded: GGUF inspection uses one HTTP Range
-request for the file header (metadata lives at the start of the file).
+Stdlib only. No weights are downloaded: GGUF inspection uses HTTP Range
+requests for the header of every GGUF the download would fetch (metadata lives
+at the start of the file). The report names the exact commit and, for each GGUF,
+the SHA-256 the Hub records, so a downloaded file can be checked against it.
 
 Usage:
   python3 security_scan.py <hf-repo-url-or-id> [--kind model|dataset]
+                          [--revision SHA] [--include GLOB ...]
                           [--local] [--runner ollama] [--json out.json]
 
 Exit code: 0 = grade A/B (clear), 1 = C (review), 2 = D/F (hold), 3 = error.
 """
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -95,6 +99,9 @@ RUNNER_FLOORS = {
     },
 }
 
+HEADER_CAP = 24 * 1024 * 1024
+MAX_GGUF_FILES = 24  # same limit as the Worker (src/security.js)
+
 GRADE_ORDER = ["A", "B", "C", "D", "F"]
 
 
@@ -127,7 +134,7 @@ def repo_id(arg):
 
 # --- GGUF header parsing -----------------------------------------------------
 
-GGUF_VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 4}
+GGUF_VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
 
 def _read_str(buf, off):
@@ -266,6 +273,26 @@ def large_safetensors_scan_exception(meta, sec_status, inventory):
     }
 
 
+def covered_files(meta, include):
+    """Files a download limited to these --include globs would fetch (fnmatch, as the hf CLI does it)."""
+    names = [s.get("rfilename", "") for s in meta.get("siblings", [])]
+    if not include:
+        return names
+    pats = [g + "*" if g.endswith("/") else g for g in include]
+    return [f for f in names if any(fnmatch.fnmatchcase(f, g) for g in pats)]
+
+
+def read_gguf_metadata(url):
+    """Metadata of a remote GGUF. Most headers fit in 1 MB; large vocabularies need more, up to 24 MB."""
+    for size in (1024 * 1024, HEADER_CAP):
+        head = fetch_range(url, size)
+        try:
+            return parse_gguf_metadata(head), len(head)
+        except (ValueError, struct.error) as e:
+            if size == HEADER_CAP or len(head) < size or str(e).startswith(("not a GGUF", "unknown gguf")):
+                raise
+
+
 def scan_l1_files(meta, sec, inventory=None):
     siblings = [s.get("rfilename", "") for s in meta.get("siblings", [])]
     loaders = [f for f in siblings if LOADER_FILE_RE.search(f)]
@@ -307,74 +334,86 @@ def scan_l1_files(meta, sec, inventory=None):
     return "A", evidence, []
 
 
-def scan_l2_template(repo, meta, kind, revision="main"):
+def scan_l2_template(repo, meta, kind, revision="main", include=None):
     evidence = {"source": None, "displayed_len": None, "actual_len": None,
                 "mismatch": False}
-    findings, notes = [], []
+    findings, notes, templates = [], [], []   # templates: (file, text, is the main one)
+    unread = False
     displayed = (meta.get("gguf") or {}).get("chat_template")
     if displayed is None:
-        cfg = meta.get("config") or {}
-        displayed = cfg.get("chat_template")
-    actual = None
+        displayed = (meta.get("config") or {}).get("chat_template")
+    evidence["displayed_len"] = len(displayed) if displayed else None
     siblings = [s.get("rfilename", "") for s in meta.get("siblings", [])]
-    ggufs = sorted(f for f in siblings if f.lower().endswith(".gguf"))
+    covered = covered_files(meta, include)
+    if include and any("[" in g for g in include):
+        return "C", evidence, ["include list uses a [..] pattern, which the Worker cannot match to exact files; review required"]
+    if include and not covered:
+        return "C", evidence, ["include list matches no file at this revision; review required"]
+    ggufs = sorted(f for f in covered if f.lower().endswith(".gguf"))
+    if len(ggufs) > MAX_GGUF_FILES:
+        evidence["source"] = "not inspected"
+        return "C", evidence, [f"{len(ggufs)} GGUF files would download, more than the {MAX_GGUF_FILES} one scan "
+                               "inspects; pass --include for the files you want"]
+    url = lambda name: HF_RESOLVE.format(repo=repo, revision=urllib.parse.quote(revision, safe=""),
+                                         path="/".join(urllib.parse.quote(p, safe="") for p in name.split("/")))
     if ggufs:
-        # Pull the header of the file a downloader would actually get and parse
-        # it ourselves. Comparing this against the Hub-displayed template is the
-        # check for the published card-vs-file swap attack.
-        url = HF_RESOLVE.format(repo=repo, revision=urllib.parse.quote(revision, safe=""),
-                                path="/".join(urllib.parse.quote(p, safe="") for p in ggufs[0].split("/")))
-        try:
-            # tokenizer token/merge arrays make GGUF metadata several MB on
-            # large-vocab models; 24MB covers them, still a fraction of one
-            # shard of the real download.
-            head = fetch_range(url, 24 * 1024 * 1024)
-            md = parse_gguf_metadata(head)
-            actual = md.get("tokenizer.chat_template")
-            evidence["source"] = f"range-read header of {ggufs[0]} ({len(head)} bytes)"
-            evidence["gguf_keys"] = len(md)
-        except Exception as e:  # noqa: BLE001
-            notes.append(f"could not independently read GGUF header: {e}")
-            evidence["source"] = "hub api only (header read failed)"
+        # Parse the header of every file a downloader would actually get. Comparing these against the Hub-displayed
+        # template is the check for the published card-vs-file swap attack.
+        evidence["gguf_files"] = []
+        for name in ggufs:
+            try:
+                md, size = read_gguf_metadata(url(name))
+                own = [(k, v) for k, v in md.items()
+                       if re.match(r"tokenizer\.chat_template(\.|$)", k) and isinstance(v, str) and v]
+                templates += [(name, v, k == "tokenizer.chat_template") for k, v in own]
+                evidence["gguf_files"].append({"file": name, "header_bytes": size, "templates": len(own)})
+            except Exception as e:  # noqa: BLE001
+                unread = True
+                evidence["gguf_files"].append({"file": name, "error": str(e)[:160]})
+                notes.append(f"could not independently read GGUF header of {name}: {e}")
+        evidence["source"] = f"range-read headers of {len(ggufs)} GGUF file(s)"
     else:
         for name in ("chat_template.jinja", "tokenizer_config.json"):
             if name in siblings:
                 try:
-                    raw = fetch_range(HF_RESOLVE.format(repo=repo, revision=urllib.parse.quote(revision, safe=""),
-                                                        path=urllib.parse.quote(name, safe="")),
-                                      1024 * 1024).decode("utf-8", "replace")
-                    if name.endswith(".json"):
-                        actual = json.loads(raw).get("chat_template")
-                    else:
-                        actual = raw
+                    raw = fetch_range(url(name), 1024 * 1024).decode("utf-8", "replace")
+                    actual = json.loads(raw).get("chat_template") if name.endswith(".json") else raw
+                    if isinstance(actual, list):  # named templates
+                        templates += [(name, t["template"], t.get("name") == "default") for t in actual
+                                      if isinstance(t, dict) and isinstance(t.get("template"), str)]
+                    elif isinstance(actual, str) and actual:
+                        templates.append((name, actual, True))
                     evidence["source"] = f"fetched {name}"
                 except Exception as e:  # noqa: BLE001
+                    unread = True
                     notes.append(f"could not fetch {name}: {e}")
                 break
-    evidence["displayed_len"] = len(displayed) if displayed else None
-    evidence["actual_len"] = len(actual) if actual else None
+    evidence["actual_len"] = len(templates[0][1]) if templates else None
 
-    if displayed and actual and displayed.strip() != actual.strip():
-        evidence["mismatch"] = True
-        findings.append({"severity": "critical",
-                         "why": "template shown on the Hub differs from the "
-                                "template inside the downloadable file",
-                         "match": "", "context": ""})
-    template = actual or displayed
-    if template:
-        findings += lint_template(template)
-    elif not ggufs:
-        notes.append("no chat template found in repo")
-    else:
-        notes.append("template not recovered; lint skipped")
-
-    worst = grade_points(findings)
-    grade = {4: "F", 3: "D", 2: "C", 1: "B", 0: "A"}[worst]
-    if template is None or actual is None:
-        grade = "C"
-        if displayed and actual is None:
+    linted = set()
+    for name, template, main in templates:
+        if main and isinstance(displayed, str) and displayed and displayed.strip() != template.strip():
+            evidence["mismatch"] = True
+            findings.append({"severity": "critical", "file": name,
+                             "why": "template shown on the Hub differs from the "
+                                    "template inside the downloadable file",
+                             "match": "", "context": ""})
+        if template not in linted:
+            linted.add(template)
+            findings += [{**f, "file": name} for f in lint_template(template)]
+    if not templates:
+        if isinstance(displayed, str):
+            findings += lint_template(displayed)
+        notes.append("template not recovered from any GGUF" if ggufs else "no chat template found in repo")
+        if displayed:
             notes.append("downloadable template was not independently verified; review required")
-    evidence["findings"] = findings[:25]
+
+    grade = {4: "F", 3: "D", 2: "C", 1: "B", 0: "A"}[grade_points(findings)]
+    # A file that could not be read never clears, and never hides a worse finding in another file.
+    if (unread or not templates) and grade in ("A", "B"):
+        grade = "C"
+    sev = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    evidence["findings"] = sorted(findings, key=lambda f: -sev.get(f["severity"], 0))[:25]
     return grade, evidence, notes
 
 
@@ -467,6 +506,8 @@ def main():
     ap.add_argument("repo")
     ap.add_argument("--kind", default="model", choices=["model", "dataset"])
     ap.add_argument("--revision", help="40-character Hub commit SHA to scan (defaults to current main)")
+    ap.add_argument("--include", action="append", default=[], metavar="GLOB",
+                    help="limit the grade to these files, as in hf download --include (repeatable)")
     ap.add_argument("--local", action="store_true", help="run host-side checks (L3/L4)")
     ap.add_argument("--runner", default="ollama")
     ap.add_argument("--json", dest="json_out")
@@ -478,34 +519,52 @@ def main():
     encoded_repo = "/".join(urllib.parse.quote(p, safe="") for p in repo.split("/"))
     api_template = (HF_API_DS_REV if args.kind == "dataset" else HF_API_REV) if args.revision else (HF_API_DS if args.kind == "dataset" else HF_API)
     api = api_template.format(repo=encoded_repo, revision=urllib.parse.quote(args.revision or "", safe=""))
-    revision = args.revision or "main"
-    report = {"repo": repo, "kind": args.kind, "revision": revision, "layers": {}, "notes": []}
+    report = {"repo": repo, "kind": args.kind, "revision": None, "scope": {"include": args.include or None},
+              "layers": {}, "notes": []}
     try:
         meta = fetch_json(api)
     except urllib.error.HTTPError as e:
         print(f"error: HF API returned {e.code} for {repo}", file=sys.stderr)
         sys.exit(3)
+    except (OSError, ValueError) as e:
+        print(f"error: could not read Hub metadata for {repo}: {e}", file=sys.stderr)
+        sys.exit(3)
+    # Everything below reads this one commit, also when no --revision was given.
+    revision = str(meta.get("sha") or "").lower()
+    if not re.fullmatch(r"[a-f0-9]{40}", revision) or (args.revision and revision != args.revision.lower()):
+        print(f"error: the Hub did not return the requested commit for {repo}", file=sys.stderr)
+        sys.exit(3)
+    report["revision"] = revision
     sec = None
     if args.kind == "model":
         try:
             sec = fetch_json(HF_SEC.format(repo=repo))
         except Exception:  # noqa: BLE001
             pass
+        # The malware-scan status is for the repo's current commit; for any other commit it is no evidence.
+        if str((sec or {}).get("sha") or "").lower() != revision:
+            sec = None
 
     inventory = None
     sec_status = (sec or {}).get("securityRepoStatus") or sec or {}
-    if args.kind == "model" and args.revision and sec_status.get("scansDone") is False:
+    ggufs = {f for f in covered_files(meta, args.include) if f.lower().endswith(".gguf")}
+    if args.kind == "model" and (ggufs or sec_status.get("scansDone") is False):
         try:
             inventory = fetch_json(HF_BLOBS_REV.format(
-                repo=encoded_repo, revision=urllib.parse.quote(args.revision, safe="")))
+                repo=encoded_repo, revision=urllib.parse.quote(revision, safe="")))
         except Exception:  # noqa: BLE001
             pass
 
     g, ev, notes = scan_l1_files(meta, sec, inventory)
     report["layers"]["L1_file"] = {"grade": g, "evidence": ev, "notes": notes}
     if args.kind == "model":
-        g, ev, notes = scan_l2_template(encoded_repo, meta, args.kind, revision)
+        g, ev, notes = scan_l2_template(encoded_repo, meta, args.kind, revision, args.include)
         report["layers"]["L2_template"] = {"grade": g, "evidence": ev, "notes": notes}
+        if str((inventory or {}).get("sha") or "").lower() == revision:
+            blobs = {f.get("rfilename"): f for f in inventory.get("siblings", [])}
+            for f in ev.get("gguf_files", []):
+                blob = blobs.get(f["file"]) or {}
+                f["sha256"], f["size_bytes"] = (blob.get("lfs") or {}).get("sha256"), blob.get("size")
     g, ev, notes = scan_l5_provenance(repo, meta)
     report["layers"]["L5_provenance"] = {"grade": g, "evidence": ev, "notes": notes}
     if args.local:
