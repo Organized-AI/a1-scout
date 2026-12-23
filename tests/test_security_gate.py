@@ -78,6 +78,48 @@ class ScoutSecurityGateTests(unittest.TestCase):
         self.assertFalse(A.security_clear(pick({"include": "a.gguf"}, ["a.gguf"])))
         self.assertTrue(A.security_clear(pick({"include": ["b", "a"]}, ["a", "b"])))
 
+    def test_a_cleared_c_passes_only_for_the_commit_and_files_that_were_reviewed(self):
+        def pick(grade="C", include=None, sha=SHA, **cleared):
+            mark = {"grade": "C", "revision": SHA, "include": include, "at": "t", **cleared}
+            return {"kind": "model", "repo": "o/r", "sec_grade": grade, "sha": sha, "extra": {"include": include} if include else {},
+                    "sec_report": json.dumps({"overall": grade, "revision": sha, "scope": {"include": include}, "cleared": mark})}
+        self.assertTrue(A.security_clear(pick()))
+        self.assertTrue(A.security_clear(pick(include=["a.gguf"])))
+        self.assertFalse(A.security_clear(graded("model", "C")))
+        for grade in ("D", "E", "F", None):
+            self.assertFalse(A.security_clear(pick(grade)))
+        self.assertFalse(A.security_clear(pick(sha="c" * 40)))
+        self.assertFalse(A.security_clear(pick(revision="c" * 40)))
+        self.assertFalse(A.security_clear(pick(include=["a.gguf"], grade="C") | {"extra": {"include": ["b.gguf"]}}))
+        self.assertFalse(A.security_clear(pick(include=["a.gguf"]) | {"extra": {}}))
+        bad = pick(); rep = json.loads(bad["sec_report"])
+        for mark in (True, {}, {"grade": "C"}, {"grade": "C", "revision": SHA}, {"grade": "D", "revision": SHA, "include": None}):
+            self.assertFalse(A.security_clear({**bad, "sec_report": json.dumps({**rep, "cleared": mark})}), mark)
+
+        base = {"repo": "o/r", "kind": "model", "overall": "C", "revision": SHA, "scope": {"include": None}}
+        ok = {"grade": "C", "revision": SHA, "include": None}
+        for extra, passes in (({}, False), ({"cleared": ok}, True), ({"cleared": {**ok, "revision": "c" * 40}}, False), ({"cleared": ok, "overall": "D"}, False)):
+            with patch.object(A, "api", return_value={**base, **extra}):
+                self.assertEqual(A.security_preflight("o/r", "model", SHA) is None, passes, extra)
+
+    def test_held_processor_files_are_asked_for_again_until_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stash = Path(tmp).resolve() / "stash"; d = stash / "models/hf/whisper-x"; d.mkdir(parents=True)
+            (d / "config.json").write_text(json.dumps({"model_type": "whisper"}))
+            info = lambda url: {"sha": SHA} if url.endswith("openai/whisper-x") else {"cardData": {"base_model": "openai/whisper-x"}}
+            fetch = lambda url, out: bool(out.write_text("{}"))
+            with patch.object(A, "STASH", stash), patch.object(A, "STATE", Path(tmp) / "state.json"), patch.object(A, "log"), \
+                 patch.object(A, "_hf_json", side_effect=info), patch.object(A, "_hf_get_file", side_effect=fetch), \
+                 patch.object(A, "security_preflight", return_value="held") as gate:
+                self.assertIsNone(A.complete_whisper_processor(d, "o/whisper-x"))
+                A.retry_held_processors()
+                self.assertEqual(A.load_state()["processor_held"], {"models/hf/whisper-x": "o/whisper-x"})
+                self.assertFalse((d / "preprocessor_config.json").exists())
+                gate.return_value = None
+                A.retry_held_processors()
+                self.assertTrue((d / "preprocessor_config.json").exists())
+                self.assertEqual(A.load_state()["processor_held"], {})
+
     def test_preflight_clears_only_the_revision_and_files_it_asked_about(self):
         new, inc = "2" * 40, ["q4.gguf"]
         good = {"repo": "o/r", "kind": "model", "overall": "B", "revision": new, "scope": {"include": inc}}

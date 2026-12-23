@@ -1326,25 +1326,36 @@ def report_covers(rep, revision, include):
     return isinstance(graded, list) and all(isinstance(g, str) for g in graded) and set(graded) == set(include or [])
 
 
+def report_passes(rep, grade, revision, include):
+    """An A or B passes, and so does a C the owner cleared on the dashboard, for this commit and these files only.
+    D, F, E and ungraded never pass, whatever the report says."""
+    if grade not in ("A", "B", "C") or not report_covers(rep, revision, include):
+        return False
+    if grade != "C":
+        return True
+    c = rep.get("cleared")
+    return isinstance(c, dict) and c.get("grade") == "C" and report_covers({"revision": c.get("revision"), "scope": c}, revision, include)
+
+
 def security_clear(pick):
-    """Only models and datasets graded A/B for the exact revision and files the download pins may pass to a download
+    """Only models and datasets graded A/B (or a cleared C) for the exact revision and files the download pins may pass to a download
     command. Checked here as well as on the Worker, so a stale grade (the repo moved, or other files were chosen, after
     it was graded) never downloads."""
     if pick.get("kind") not in ("model", "dataset"):
         return True
-    return pick.get("sec_grade") in ("A", "B") and report_covers(security_report(pick), pick.get("sha"), include_of(pick))
+    return report_passes(security_report(pick), pick.get("sec_grade"), pick.get("sha"), include_of(pick))
 
 
 def security_hold_reason(pick):
     grade = pick.get("sec_grade") or "unscanned"
     if grade in ("A", "B"):
         return f"security grade {grade} is for another revision or other files; waiting for a new grade"
-    return f"security grade {grade}; review required"
+    return f"security grade {grade}; review required" + (": clear it on the dashboard's Scout page" if grade == "C" else "")
 
 
 def security_preflight(repo, kind, revision, include=None):
     """Ask the Worker to grade files that are not an approved pick (an update, a companion file) right before fetching
-    them. Returns None when clear, else why not. Anything but an A/B for this exact revision and file list is a hold."""
+    them. Returns None when clear, else why not. Anything but an A/B or a cleared C for this exact revision and file list is a hold."""
     if not re.fullmatch(r"[0-9a-fA-F]{40}", str(revision or "")):
         return "security grade unavailable; no exact revision to grade"
     try:
@@ -1352,9 +1363,11 @@ def security_preflight(repo, kind, revision, include=None):
     except Exception as e:
         return f"security grade unavailable; held for review ({str(e)[:160]})"
     grade = rep.get("overall") if isinstance(rep, dict) else None
-    if grade not in ("A", "B"):
+    if grade not in ("A", "B", "C"):
         return f"security grade {grade or 'unavailable'}; held for review"
-    if rep.get("repo") != repo or rep.get("kind") != kind or not report_covers(rep, revision, include):
+    if grade == "C" and not rep.get("cleared"):
+        return "security grade C; held for review: clear it on the dashboard's Scout page"
+    if rep.get("repo") != repo or rep.get("kind") != kind or not report_passes(rep, grade, revision, include):
         return f"security grade {grade} is not for this revision and these files; held for review"
     return None
 
@@ -1612,6 +1625,22 @@ def _hf_get_file(url, out: Path):
         return False
 
 
+def retry_held_processors():
+    """Processor files held by their base's grade are asked for again each run, so clearing the grade is enough."""
+    for path, repo in list(load_state().get("processor_held", {}).items()):
+        s = load_state(); s["processor_held"].pop(path, None); save_state(s)    # held again: put back below
+        dest = STASH / path
+        if not dest.is_dir() or not inside_stash(dest):
+            continue
+        try:
+            base = complete_whisper_processor(dest, repo)
+            if base:
+                log(f"added Whisper processor files from {base} to {path}")
+        except Exception as e:
+            log(f"processor check skipped: {e}")
+            s = load_state(); s.setdefault("processor_held", {})[path] = repo; save_state(s)
+
+
 def complete_whisper_processor(dest: Path, repo, get_json=None, get_file=None, preflight=None):
     """Whisper repos converted with mlx-audio (model.safetensors + tiktoken) ship without the processor files mlx-audio
     loads (preprocessor_config.json, tokenizer, normalizer), so they fail offline. Fetch those small files from the
@@ -1636,6 +1665,7 @@ def complete_whisper_processor(dest: Path, repo, get_json=None, get_file=None, p
     held = (preflight or security_preflight)(base, "model", rev, WHISPER_PROCESSOR_FILES)
     if held:
         log(f"  processor files from {base} not fetched: {held}")
+        s = load_state(); s.setdefault("processor_held", {})[str(dest.relative_to(STASH)) if dest.is_relative_to(STASH) else str(dest)] = repo; save_state(s)
         return None
     got = [f for f in WHISPER_PROCESSOR_FILES
            if not (dest / f).exists() and get_file(f"{HF_SITE}/{base}/resolve/{rev}/{f}", dest / f)]
@@ -2015,6 +2045,7 @@ def run_mounted(trigger):
     else:
         log(f"scan: {scan.get('candidates')} candidates, {scan.get('new_picks')} new, {scan.get('auto_approved')} auto-approved, errors={len(scan.get('errors', []))}")
     done, waiting = fetch_approved(spent)
+    retry_held_processors()
     if done or report["updated"]:
         catalog = build_catalog()
         push_catalog(catalog)

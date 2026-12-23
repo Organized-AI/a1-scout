@@ -4,6 +4,7 @@
 """
 import json, sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "agent"))
@@ -41,7 +42,8 @@ class Processor(unittest.TestCase):
 
     def test_a_base_that_is_not_cleared_is_not_fetched(self):
         self.held = "security grade C; held for review"
-        self.assertIsNone(A.complete_whisper_processor(self.d, "mlx-community/whisper-large-v3-turbo-4bit", self.get_json, self.get_file, self.preflight))
+        with patch.object(A, "STATE", Path(self.tmp.name) / "state.json"):
+            self.assertIsNone(A.complete_whisper_processor(self.d, "mlx-community/whisper-large-v3-turbo-4bit", self.get_json, self.get_file, self.preflight))
         self.assertEqual(self.urls, [])
         self.assertEqual(self.asked, [("openai/whisper-large-v3-turbo", "model", "41f01f3f", A.WHISPER_PROCESSOR_FILES)])
 
