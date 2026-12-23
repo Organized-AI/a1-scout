@@ -1303,6 +1303,75 @@ def needs_license(lines=None):
     return blocked
 
 
+def security_report(pick):
+    """The stored scan report as a dict, or {} when missing or unreadable."""
+    rep = pick.get("sec_report")
+    if isinstance(rep, str):
+        try:
+            rep = json.loads(rep)
+        except ValueError:
+            return {}
+    return rep if isinstance(rep, dict) else {}
+
+
+def report_covers(rep, revision, include):
+    """Whether a scan report is for exactly this commit and these files. A report that doesn't name its scope came from
+    a Worker that inspected only the first GGUF of a repo, so it covers nothing."""
+    rev, scope = rep.get("revision"), rep.get("scope")
+    if not (isinstance(rev, str) and re.fullmatch(r"[0-9a-fA-F]{40}", rev) and rev.lower() == str(revision or "").lower()):
+        return False
+    if not isinstance(scope, dict) or "include" not in scope:
+        return False
+    graded = scope["include"] or []
+    return isinstance(graded, list) and all(isinstance(g, str) for g in graded) and set(graded) == set(include or [])
+
+
+def report_passes(rep, grade, revision, include):
+    """An A or B passes, and so does a C the owner cleared on the dashboard, for this commit and these files only.
+    D, F, E and ungraded never pass, whatever the report says."""
+    if grade not in ("A", "B", "C") or not report_covers(rep, revision, include):
+        return False
+    if grade != "C":
+        return True
+    c = rep.get("cleared")
+    return isinstance(c, dict) and c.get("grade") == "C" and report_covers({"revision": c.get("revision"), "scope": c}, revision, include)
+
+
+def security_clear(pick):
+    """Only models and datasets graded A/B (or a cleared C) for the exact revision and files the download pins may pass to a download
+    command. Checked here as well as on the Worker, so a stale grade (the repo moved, or other files were chosen, after
+    it was graded) never downloads."""
+    if pick.get("kind") not in ("model", "dataset"):
+        return True
+    return report_passes(security_report(pick), pick.get("sec_grade"), pick.get("sha"), include_of(pick))
+
+
+def security_hold_reason(pick):
+    grade = pick.get("sec_grade") or "unscanned"
+    if grade in ("A", "B"):
+        return f"security grade {grade} is for another revision or other files; waiting for a new grade"
+    return f"security grade {grade}; review required" + (": clear it on the dashboard's Scout page" if grade == "C" else "")
+
+
+def security_preflight(repo, kind, revision, include=None):
+    """Ask the Worker to grade files that are not an approved pick (an update, a companion file) right before fetching
+    them. Returns None when clear, else why not. Anything but an A/B or a cleared C for this exact revision and file list is a hold."""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", str(revision or "")):
+        return "security grade unavailable; no exact revision to grade"
+    try:
+        rep = api("/api/picks/scan", "POST", {"repo": repo, "kind": kind, "revision": revision, "include": list(include or []) or None})
+    except Exception as e:
+        return f"security grade unavailable; held for review ({str(e)[:160]})"
+    grade = rep.get("overall") if isinstance(rep, dict) else None
+    if grade not in ("A", "B", "C"):
+        return f"security grade {grade or 'unavailable'}; held for review"
+    if grade == "C" and not rep.get("cleared"):
+        return "security grade C; held for review: clear it on the dashboard's Scout page"
+    if rep.get("repo") != repo or rep.get("kind") != kind or not report_passes(rep, grade, revision, include):
+        return f"security grade {grade} is not for this revision and these files; held for review"
+    return None
+
+
 def plan_queue(picks, spent, cap, blocked=None):
     """Mirror fetch_approved's ordering and cap so the site can show what downloads now and what waits.
     Picks that need a license accepted on the Hub are listed as such and don't count toward the run's total."""
@@ -1310,6 +1379,9 @@ def plan_queue(picks, spent, cap, blocked=None):
     q, s = [], spent
     for p in picks:
         size = p.get("size_bytes") or 0
+        if not security_clear(p):
+            q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size,
+                      "when": security_hold_reason(p)}); continue
         if p["repo"] in blocked:
             q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size, "when": "needs license"}); continue
         now = not (s + size > cap and not (s == 0 and size > cap))
@@ -1398,6 +1470,9 @@ def queue_after(run, cap):
         if p["repo"] in taken:
             continue
         size = p.get("size_bytes") or 0
+        if not security_clear(p):
+            q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size,
+                      "when": security_hold_reason(p)}); continue
         if p["repo"] in blocked:
             q.append({"repo": p["repo"], "kind": p["kind"], "bytes": size, "when": "needs license"}); continue
         fits = spent + size <= cap
@@ -1408,12 +1483,18 @@ def queue_after(run, cap):
 
 
 def fetch_approved(spent=0):
-    picks = api("/api/picks?status=approved&include_ok=1")
+    picks = api("/api/picks?status=approved&include_ok=1&security_ok=1")
+    security_held = [p for p in picks if not security_clear(p)]
+    for p in security_held:
+        log(f"security hold {p.get('kind')} {p.get('repo')}: {security_hold_reason(p)}; not downloading")
+    picks = [p for p in picks if security_clear(p)]
     who = sh(["hf", "auth", "whoami"])
     hf_logged_in = who.returncode == 0 and "Not logged in" not in (who.stdout + who.stderr)
     cap = float(ENV["RUN_CAP_GB"]) * 1e9
     floor = float(ENV["FREE_FLOOR_GB"]) * 1e9
     done, waiting = [], []
+    # Held picks are reported with the run (dashboard and notification), not only in the log.
+    waiting.extend((p["repo"], security_hold_reason(p)) for p in security_held)
     # If nothing has downloaded yet this plug-in, let one over-cap item go first so it isn't starved forever.
     if spent == 0:
         big = [p for p in picks if (p.get("size_bytes") or 0) > cap]
@@ -1544,10 +1625,26 @@ def _hf_get_file(url, out: Path):
         return False
 
 
-def complete_whisper_processor(dest: Path, repo, get_json=None, get_file=None):
+def retry_held_processors():
+    """Processor files held by their base's grade are asked for again each run, so clearing the grade is enough."""
+    for path, repo in list(load_state().get("processor_held", {}).items()):
+        s = load_state(); s["processor_held"].pop(path, None); save_state(s)    # held again: put back below
+        dest = STASH / path
+        if not dest.is_dir() or not inside_stash(dest):
+            continue
+        try:
+            base = complete_whisper_processor(dest, repo)
+            if base:
+                log(f"added Whisper processor files from {base} to {path}")
+        except Exception as e:
+            log(f"processor check skipped: {e}")
+            s = load_state(); s.setdefault("processor_held", {})[path] = repo; save_state(s)
+
+
+def complete_whisper_processor(dest: Path, repo, get_json=None, get_file=None, preflight=None):
     """Whisper repos converted with mlx-audio (model.safetensors + tiktoken) ship without the processor files mlx-audio
     loads (preprocessor_config.json, tokenizer, normalizer), so they fail offline. Fetch those small files from the
-    repo's base model at a pinned revision. Only adds files; never overwrites or deletes. Returns the base repo or None."""
+    repo's base model at a pinned revision, once that base passes the same security grade as any download. Only adds files; never overwrites or deletes. Returns the base repo or None."""
     get_json, get_file = get_json or _hf_json, get_file or _hf_get_file
     if not dest.is_dir() or (dest / "preprocessor_config.json").exists():
         return None
@@ -1564,7 +1661,12 @@ def complete_whisper_processor(dest: Path, repo, get_json=None, get_file=None):
     base = base[0] if isinstance(base, list) and base else base
     if not isinstance(base, str) or "/" not in base:
         return None
-    rev = (get_json(f"{HF_SITE}/api/models/{base}") or {}).get("sha") or "main"
+    rev = (get_json(f"{HF_SITE}/api/models/{base}") or {}).get("sha")
+    held = (preflight or security_preflight)(base, "model", rev, WHISPER_PROCESSOR_FILES)
+    if held:
+        log(f"  processor files from {base} not fetched: {held}")
+        s = load_state(); s.setdefault("processor_held", {})[str(dest.relative_to(STASH)) if dest.is_relative_to(STASH) else str(dest)] = repo; save_state(s)
+        return None
     got = [f for f in WHISPER_PROCESSOR_FILES
            if not (dest / f).exists() and get_file(f"{HF_SITE}/{base}/resolve/{rev}/{f}", dest / f)]
     if "preprocessor_config.json" not in got:
@@ -1731,6 +1833,10 @@ def apply_update(pl, report, spent, cap, floor):
     src = STASH / pl["path"]
     new7, old7 = pl["new"][:7], pl["revision"][:7]
     wait = lambda why: report["waiting"].append({"repo": pl["repo"], "from": pl["revision"], "to": pl["new"], "why": why})
+    if pl["kind"] in ("model", "dataset"):
+        held = security_preflight(pl["repo"], pl["kind"], pl["new"], pl.get("include"))
+        if held:
+            wait(held); return 0
     if spent + pl["download_bytes"] > cap:
         wait(f"{pl['download_bytes']/1e9:.1f} GB to download; over this run's {ENV['RUN_CAP_GB']} GB cap"); return 0
     if free_bytes() - pl["total_bytes"] < floor:
@@ -1781,7 +1887,8 @@ def apply_update(pl, report, spent, cap, floor):
     with (STASH / f"manifests/scout-{today}.sha256").open("a") as fh:
         fh.write("\n".join(sha256_lines(src, STASH)) + "\n")
     add_pin({"repo": pl["repo"], "type": pl["kind"], "revision": pl["new"], "path": pl["path"], "bytes": got, "added": today,
-             "updated_from": pl["revision"], "previous_path": str(prev.relative_to(STASH))})
+             "updated_from": pl["revision"], "previous_path": str(prev.relative_to(STASH)),
+             **({"include": pl["include"]} if pl.get("include") else {})})  # or the next update would fetch the whole repo
     report["updated"].append({"repo": pl["repo"], "from": pl["revision"], "to": pl["new"], "bytes": got, "previous_path": str(prev.relative_to(STASH))})
     log(f"  updated; previous version kept at {prev.relative_to(STASH)}")
     activity(force=True, current=None, done=(ACT.get("done") or []) + [{"repo": pl["repo"], "bytes": got, "what": "updated"}])
@@ -1951,6 +2058,7 @@ def _run_mounted_traced(trigger, trace):
         log(f"scan: {scan.get('candidates')} candidates, {scan.get('new_picks')} new, {scan.get('auto_approved')} auto-approved, errors={len(scan.get('errors', []))}")
     with trace.span("stash.download"):
         done, waiting = fetch_approved(spent)
+        retry_held_processors()
     if done or report["updated"]:
         catalog = build_catalog()
         push_catalog(catalog)
