@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 func checkRAM() throws {
     let url = "https://www.facebook.com/marketplace/item/123456789/"
@@ -44,6 +45,18 @@ func checkRAM() throws {
     precondition(safe == thread.id && thread.listing?.absoluteString == url)
     precondition(thread.permits("counter") && !thread.permits("accept"))
     precondition(thread.ladder?.walkAway == 1150 && thread.thread.first?.amount == 1200)
+    precondition(thread.canCopy("Can we meet tomorrow?", kind: "counter"))
+    precondition(!thread.canCopy("Agreed", kind: "accept"))
+    precondition(!thread.canCopy("  \n ", kind: nil))
+    precondition(!thread.canCopy(String(repeating: "a", count: 2001), kind: nil))
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let first = try FollowUp.request(thread.id, at: now.addingTimeInterval(3600), now: now)
+    let later = try FollowUp.request(thread.id, at: now.addingTimeInterval(7200), now: now)
+    precondition(first.identifier == later.identifier)
+    precondition(first.trigger?.repeats == false)
+    precondition(!first.content.body.contains(thread.id) && !first.content.body.contains("1200"))
+    precondition((try? FollowUp.request(thread.id, at: now, now: now)) == nil)
+    precondition((try? FollowUp.identifier("other")) == nil)
     let history: MarketHistory = try RAMService.decode(Data(#"""
     {"days_of_data":[
       {"observed_day":"2026-12-22","group_key":"one","median":1200},

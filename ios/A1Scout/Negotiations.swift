@@ -145,6 +145,7 @@ struct NegotiationDetail: View {
                         if let issue = store.issue { Text(issue).foregroundStyle(.orange) }
                         composer(thread)
                         incoming
+                        FollowUpControl(id: id).id(thread.thread.count)
                     }
                     Text("Recorded messages").eyebrow().foregroundStyle(.secondary)
                     ForEach(Array(thread.thread.enumerated().reversed()), id: \.offset) { _, line in
@@ -215,39 +216,26 @@ struct NegotiationDetail: View {
                     }
                 }
             }
-            if let url = thread.listing { MarketplaceButton("View listing and messages", url: url) }
+            if let url = thread.listing { MarketplaceButton("View listing and messages", url: url, assistant: thread.closed ? nil : assistant(thread)) }
         }.card()
+    }
+
+    func assistant(_ thread: Negotiation) -> OfferContext {
+        let matching = store.feed?.deals.ranked.first { $0.isFacebook && $0.link == thread.listing }
+        return OfferContext(thread: thread, median: matching?.market?.median, draft: $draft, kind: $kind,
+                            suggestion: $suggestion, suggest: { await store.suggest(id) }, selected: { savedDraft = nil })
     }
 
     func composer(_ thread: Negotiation) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button {
-                Task { suggestion = await store.suggest(id) }
-            } label: { Label("Suggest next move", systemImage: "sparkles") }.buttonStyle(ActionButton(primary: false))
-            if let suggestion {
-                if let reason = suggestion.move.reason { Text(reason).font(.callout) }
-                ForEach(Array(suggestion.drafts.enumerated()), id: \.offset) { _, option in
-                    if thread.permits(option.kind) {
-                        Button {
-                            draft = option.text
-                            kind = option.kind
-                            savedDraft = nil
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(option.source == "ai" ? "Use AI draft" : "Use suggested draft").font(.subheadline.bold())
-                                Text(option.text).font(.callout).foregroundStyle(.primary).multilineTextAlignment(.leading)
-                            }
-                        }
-                    }
-                }
-            }
+            DraftChoices(context: assistant(thread))
             Text("Your message").eyebrow()
             TextField("Write or edit your offer", text: $draft, axis: .vertical)
                 .lineLimit(3...10).padding(12).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
-            let invalid = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.utf16.count > 2000 || !thread.permits(kind)
+            let invalid = !thread.canCopy(draft, kind: kind)
             if let listing = thread.listing {
                 MarketplaceButton("Review offer on Facebook", url: thread.offer == nil ? listing : MarketLink.inbox,
-                                  draft: draft, listing: listing).disabled(invalid)
+                                  primary: true, assistant: assistant(thread))
             }
             Text("Use Copy offer in the Facebook panel. Verify the seller, paste and send there. Record only messages you sent.")
                 .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

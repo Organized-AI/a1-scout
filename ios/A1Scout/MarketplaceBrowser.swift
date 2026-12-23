@@ -1,50 +1,55 @@
 import SwiftUI
-import UniformTypeIdentifiers
 import WebKit
-
-// Facebook cookies live only for the current RAM Scout session.
-@MainActor @Observable final class MarketplaceSession {
-    private(set) var data = WKWebsiteDataStore.nonPersistent()
-    func end() { data = .nonPersistent() }
-}
 
 struct MarketplaceButton: View {
     let title: String
+    let primary: Bool
     let url: URL
-    let draft: String?
+    let assistant: OfferContext?
     let listing: URL?
     let useListing: ((URL) -> Void)?
     @State private var selected: URL?
     @State private var showing = false
+    @State private var failed = false
     @Environment(MarketplaceSession.self) private var session
 
-    init(_ title: String, url: URL, draft: String? = nil, listing: URL? = nil, useListing: ((URL) -> Void)? = nil) {
+    init(_ title: String, url: URL, primary: Bool = false, assistant: OfferContext? = nil, useListing: ((URL) -> Void)? = nil) {
         self.useListing = useListing
         self.title = title
         self.url = url
-        self.draft = draft
-        self.listing = listing ?? MarketLink.listing(url.absoluteString)
+        self.assistant = assistant
+        self.primary = primary
+        self.listing = assistant?.thread.listing ?? MarketLink.listing(url.absoluteString)
     }
 
     var body: some View {
-        Button { showing = true } label: {
+        Button {
+            Task {
+                if await session.prepare() { showing = true }
+                else { failed = true }
+            }
+        } label: {
             Label(title, systemImage: "bubble.left.and.bubble.right")
-        }.buttonStyle(ActionButton(primary: draft != nil))
+        }.buttonStyle(ActionButton(primary: primary))
+        .disabled(session.busy)
+        .alert("Facebook is locked", isPresented: $failed) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(session.issue ?? "Try again from Messages.") }
         .sheet(isPresented: $showing, onDismiss: {
             if let selected { useListing?(selected) }
             selected = nil
         }) {
-            MarketplaceBrowser(url: url, draft: draft, listing: listing, data: session.data,
+            MarketplaceBrowser(url: url, assistant: assistant, listing: listing, data: session.data,
                                canSelect: useListing != nil, selected: $selected)
                 .presentationDetents([.large])
         }
-        .onChange(of: session.data) { _, _ in selected = nil; showing = false }
+        .onChange(of: session.generation) { _, _ in selected = nil; showing = false }
     }
 }
 
 private struct MarketplaceBrowser: View {
     let url: URL
-    let draft: String?
+    let assistant: OfferContext?
     let listing: URL?
     let data: WKWebsiteDataStore
     let canSelect: Bool
@@ -53,7 +58,6 @@ private struct MarketplaceBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var page = FacebookPage()
-    @State private var copied = false
 
     var body: some View {
         NavigationStack {
@@ -74,20 +78,9 @@ private struct MarketplaceBrowser: View {
                         dismiss()
                     }.font(.subheadline.bold()).padding(12)
                 }
-                if let draft {
+                if let assistant {
                     Divider()
-                    HStack {
-                        Text(draft).font(.callout).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copied ? "Copy again" : "Copy offer") {
-                            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: draft]],
-                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
-                            copied = true
-                        }.buttonStyle(.borderedProminent)
-                    }.padding(12)
-                    if copied {
-                        Text("Paste in the correct chat and tap Send on Facebook.")
-                            .font(.caption).padding(.bottom, 8)
-                    }
+                    OfferPanel(context: assistant)
                 }
             }
             .navigationTitle(page.host ?? "Facebook").navigationBarTitleDisplayMode(.inline)
@@ -97,7 +90,7 @@ private struct MarketplaceBrowser: View {
                     Menu {
                         Button("Browse Marketplace", systemImage: "storefront") { page.load(MarketLink.browse) }
                         Button("All messages", systemImage: "bubble.left.and.bubble.right") { page.load(MarketLink.messages) }
-                        Button("End Facebook session", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                        Button(session.saved ? "Forget Facebook on this device" : "End Facebook session", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                             session.end()
                             dismiss()
                         }

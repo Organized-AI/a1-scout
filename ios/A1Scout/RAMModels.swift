@@ -182,6 +182,9 @@ struct Negotiation: Decodable, Identifiable, Sendable {
     var listing: URL? { MarketLink.listing(url ?? "") }
     var closed: Bool { ["agreed", "bought", "walked", "lost", "expired"].contains(status) }
     var name: String { title?.isEmpty == false ? title! : "Marketplace listing" }
+    func canCopy(_ text: String, kind: String?) -> Bool {
+        permits(kind) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= 2000
+    }
     func permits(_ kind: String?) -> Bool {
         !closed && mode == "message" && (kind != "accept" || checklist?.acceptOpen == true)
     }

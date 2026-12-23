@@ -137,6 +137,7 @@ struct RAMService: Sendable {
         guard let api, let board = await attempt({ try await api.board() }) else { return }
         service = api
         threads = board.negotiations.filter { $0.mode == "message" && $0.listing != nil }
+        for thread in threads where thread.closed { FollowUp.cancel(thread.id) }
     }
     private func update(_ thread: Negotiation) {
         threads.removeAll { $0.id == thread.id }
@@ -153,6 +154,7 @@ struct RAMService: Sendable {
     }
     func record(_ id: String, input: MessageInput) async -> Logged? {
         guard let service, let result = await attempt({ try await service.record(id, input: input) }) else { return nil }
+        if input.direction == "in" || result.negotiation.closed { FollowUp.cancel(id) }
         update(result.negotiation)
         return result
     }

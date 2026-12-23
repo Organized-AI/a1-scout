@@ -12,12 +12,14 @@ struct ListingSeed {
 }
 
 struct RAMHome: View {
+    private enum Section { case market, messages, negotiations }
     var standalone = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var store = RAMStore()
     @State private var facebook = MarketplaceSession()
-    @State private var offers = false
+    @State private var section = Section.market
+    private var offers: Bool { section == .negotiations }
     @State private var seed: ListingSeed?
     @State private var showNew = false
     @State private var waitingForLogin = false
@@ -28,11 +30,14 @@ struct RAMHome: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Picker("RAM Scout", selection: $offers) {
-                        Text("Market").tag(false)
-                        Text("Negotiations").tag(true)
+                    Picker("RAM Scout", selection: $section) {
+                        Text("Market").tag(Section.market)
+                        Text("Messages").tag(Section.messages)
+                        Text("Negotiations").tag(Section.negotiations)
                     }.pickerStyle(.segmented)
-                    if offers {
+                    if section == .messages {
+                        MarketplaceMessages(start: start)
+                    } else if offers {
                         if store.unlocked {
                             NegotiationList(store: store, selected: $selected, start: start)
                                 .sheet(isPresented: $showNew) {
@@ -56,7 +61,7 @@ struct RAMHome: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if store.unlocked {
                         Button("Lock", systemImage: "lock.fill") { lock() }
-                    } else if !offers {
+                    } else if section == .market {
                         Button("Refresh", systemImage: "arrow.clockwise") { Task { await store.refresh() } }
                             .disabled(store.loading)
                     }
@@ -66,14 +71,14 @@ struct RAMHome: View {
                 if store.unlocked { NegotiationDetail(store: store, id: id) }
             }
             .refreshable {
-                if offers { await store.unlock() } else { await store.refresh() }
+                if offers { await store.unlock() } else if section == .market { await store.refresh() }
             }
         }
         .environment(facebook)
         .tint(.gold)
         .task { if store.feed == nil { await store.refresh() } }
         .onChange(of: store.unlocked) { _, value in
-            if !value { facebook.end(); selected = nil; showNew = false; waitingForLogin = false }
+            if !value { facebook.lock(); selected = nil; showNew = false; waitingForLogin = false }
             else if waitingForLogin { waitingForLogin = false; resumeListing() }
         }
         .onChange(of: offers) { _, value in
@@ -92,19 +97,19 @@ struct RAMHome: View {
         }
         .privacySensitive()
         .overlay {
-            if phase != .active && offers { Color.canvas.ignoresSafeArea() }
+            if phase != .active && section != .market { Color.canvas.ignoresSafeArea() }
         }
     }
     func lock() {
         selected = nil
         showNew = false
         seed = nil
-        if !store.unlocked { facebook.end() }
+        if !store.unlocked { facebook.lock() }
         store.lock()
     }
     func start(_ listing: ListingSeed?) {
         seed = listing
-        offers = true
+        section = .negotiations
         if store.unlocked { resumeListing() } else { waitingForLogin = true }
     }
     func resumeListing() {
