@@ -165,6 +165,9 @@ function withPrivate(r) {
 // to /login but not the form post, so the page copies it into a field and a good sign-in returns to Bench with it.
 // Only this exact shape is accepted, and only ever as a same-site path.
 const RAM_SCOUT_HASH = /^#ram-scout-macs=[A-Za-z0-9_-]{1,200000}$/;
+// A link from another site (scout.organizedai.vip/login) arrives without the SameSite=Strict cookie, so the page asks
+// again from here, where the cookie is sent, and skips the form when this browser is already signed in.
+const RESUME = `fetch('/api/picks/counts').then(function(r){if(r.ok)location.replace(f&&f.value?'/?view=bench'+f.value:'/');}).catch(function(){});`;
 const LOGIN_HTML = (msg = "", next = "") => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>A1 Scout</title><style>
 :root{--bg:#f4f3ef;--fg:#1d2021;--muted:#666d70;--line:#d6d4cd;--accent:#1f1f1f;--bad:#a8362c;color-scheme:light}
@@ -179,7 +182,7 @@ code{font-size:.85em}.bad{color:var(--bad);min-height:1.2em}</style></head><body
 <input id="token" name="token" type="password" autocomplete="current-password" placeholder="SCOUT_TOKEN" required autofocus>
 <input type="hidden" name="next" value="${RAM_SCOUT_HASH.test(next) ? next : ""}"><p id="rs" ${RAM_SCOUT_HASH.test(next) ? "" : "hidden"}>Signing in opens Bench with the Macs from RAM Scout.</p>
 <button type="submit">Sign in</button><div class="bad">${msg}</div></form>
-<script>(function(){var h=location.hash,f=document.querySelector('input[name=next]');if(f&&/^#ram-scout-macs=[A-Za-z0-9_-]+$/.test(h)){f.value=h;document.getElementById('rs').hidden=false;}})();</script></body></html>`;
+<script>(function(){var h=location.hash,f=document.querySelector('input[name=next]');if(f&&/^#ram-scout-macs=[A-Za-z0-9_-]+$/.test(h)){f.value=h;document.getElementById('rs').hidden=false;}${msg ? "" : RESUME}})();</script></body></html>`;
 const loginPage = (msg, status = 401, next = "") => withPrivate(new Response(LOGIN_HTML(msg, next), { status, headers: { "content-type": "text/html; charset=utf-8" } }));
 
 async function login(req, env) {
