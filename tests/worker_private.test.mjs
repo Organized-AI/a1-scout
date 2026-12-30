@@ -80,3 +80,11 @@ test("signing in from a RAM Scout link returns to Bench with the Macs, and nothi
   assert.match(page, /name="next" value=""/);
   assert.match(page, /\/\^#ram-scout-macs=\[A-Za-z0-9_-\]\+\$\/\.test\(h\)/);
 });
+
+test("the login page skips the form for a browser that is already signed in, but not after a wrong token", async () => {
+  const resume = /fetch\('\/api\/picks\/counts'\)/;
+  assert.match(await (await get("/login")).text(), resume);
+  const bad = await signIn("wrong");
+  assert.equal(bad.status, 401);
+  assert.doesNotMatch(await bad.text(), resume);
+});
