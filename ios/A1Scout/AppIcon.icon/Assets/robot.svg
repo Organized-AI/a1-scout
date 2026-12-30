@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Robot hand from the lower right: square-cornered forearm and palm, jointed fingers under the human palm. -->
+  <g fill="#FFFFFF">
+    <rect x="634" y="610" width="300" height="164" rx="22" transform="rotate(35 784 692)"/>
+    <rect x="540" y="430" width="250" height="210" rx="30"/>
+    <rect x="330" y="630" width="76" height="66" rx="16"/>
+    <rect x="414" y="640" width="76" height="66" rx="16"/>
+    <rect x="498" y="646" width="76" height="66" rx="16"/>
+  </g>
+</svg>

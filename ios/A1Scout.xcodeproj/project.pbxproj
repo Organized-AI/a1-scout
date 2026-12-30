@@ -1,0 +1,25 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 77;
+ objects = {
+  A10000000000000000000001 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2660;}; buildConfigurationList = A10000000000000000000002; developmentRegion = en; knownRegions = (en, Base); mainGroup = A10000000000000000000003; preferredProjectObjectVersion = 77; productRefGroup = A10000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A10000000000000000000005,);};
+  A10000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000006,A10000000000000000000007,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+  A10000000000000000000003 = {isa = PBXGroup; children = (A10000000000000000000016,A10000000000000000000008,A10000000000000000000004,); sourceTree = "<group>";};
+  A10000000000000000000004 = {isa = PBXGroup; children = (A10000000000000000000009,); name = Products; sourceTree = "<group>";};
+  A10000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = A10000000000000000000010; buildPhases = (A10000000000000000000011,A10000000000000000000012,A10000000000000000000013,); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (A10000000000000000000008,); name = A1Scout; productName = A1Scout; productReference = A10000000000000000000009; productType = "com.apple.product-type.application";};
+  A10000000000000000000006 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; CLANG_ENABLE_MODULES = YES;}; name = Debug;};
+  A10000000000000000000007 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 6.0; SWIFT_COMPILATION_MODE = wholemodule; CLANG_ENABLE_MODULES = YES; VALIDATE_PRODUCT = YES;}; name = Release;};
+  A10000000000000000000008 = {isa = PBXFileSystemSynchronizedRootGroup; path = A1Scout; sourceTree = "<group>";};
+  A10000000000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = A1Scout.app; sourceTree = BUILT_PRODUCTS_DIR;};
+  A10000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000014,A10000000000000000000015,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+  A10000000000000000000011 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
+  A10000000000000000000012 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
+  A10000000000000000000013 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
+  A10000000000000000000014 = {isa = XCBuildConfiguration; baseConfigurationReference = A10000000000000000000016; buildSettings = {}; name = Debug;};
+  A10000000000000000000015 = {isa = XCBuildConfiguration; baseConfigurationReference = A10000000000000000000016; buildSettings = {}; name = Release;};
+  A10000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = SOURCE_ROOT;};
+ };
+ rootObject = A10000000000000000000001;
+}

@@ -1,0 +1,47 @@
+{
+  "fill": {
+    "automatic-gradient": "srgb:0.98431,0.87843,0.30196,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "human.svg",
+          "name": "human"
+        },
+        {
+          "glass": true,
+          "image-name": "robot.svg",
+          "name": "robot",
+          "fill-specializations": [
+            {
+              "value": {
+                "solid": "srgb:0.11000,0.11000,0.12000,1.00000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "srgb:0.82000,0.82000,0.84000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.3
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "iOS"
+    ]
+  }
+}
