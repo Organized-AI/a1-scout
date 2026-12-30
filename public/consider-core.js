@@ -165,6 +165,15 @@
   function perTurnTokens(sessions) {
     return (sessions || []).filter(s => Number.isFinite(s?.tokens_in) && Number(s?.turns) >= 1).map(s => s.tokens_in / Number(s.turns));
   }
+  // One context size per session for the p95: the largest single request the agent saw (max_context, collected since the
+  // per-request change), else the per-prompt estimate above for sessions from older agents.
+  function contextSamples(sessions) {
+    return (sessions || []).map(s => {
+      const m = Number(s?.max_context);
+      if (Number.isFinite(m) && m > 0) return m;
+      return Number.isFinite(s?.tokens_in) && Number(s?.turns) >= 1 ? s.tokens_in / Number(s.turns) : null;
+    }).filter(v => v != null);
+  }
   // The context a model can actually be asked to hold: the p95 per-turn context, capped at the model's own window
   // (max_position_embeddings from its config, as the agent's drive catalog records it) when that is known.
   // Suites whose model never holds a coding-session context: speech (asr transcribes audio; whisper's text context is a
@@ -184,6 +193,6 @@
   root.ConsiderCore = Object.freeze({
     chipName, bandwidthFor, machineId, bandwidthForMachine, LAB_SPECS,
     USABLE, budgetBytes, fitsBytes, scaleTokS, UP, DOWN, kindOfRatio,
-    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits, perTurnTokens, contextTokensFor, CONTEXT_FREE_SUITES,
+    verdictOf, summaryOf, SIGNALS, weightsFor, KV_BYTES_PER_TOKEN, p95, contextFits, perTurnTokens, contextSamples, contextTokensFor, CONTEXT_FREE_SUITES,
   });
 })(typeof window !== "undefined" ? window : globalThis);

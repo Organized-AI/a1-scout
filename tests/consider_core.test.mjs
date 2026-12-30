@@ -114,3 +114,8 @@ test("a workflow with no speed figure is unknown, not slower", () => {
   const s = C.summaryOf([{ kind: "faster", x: 2 }, { kind: "unknown" }, { kind: "same", x: 1 }]);
   assert.equal(s.worse, 0);
 });
+
+test("context samples: a session's largest request when reported, else input per prompt", () => {
+  const xs = C.contextSamples([{ max_context: 90_000, tokens_in: 9_000_000, turns: 10 }, { tokens_in: 30_000, turns: 3 }, { max_context: 0, tokens_in: 400, turns: 4 }, { tokens_in: 5 }]);
+  assert.deepEqual(Array.from(xs), [90_000, 10_000, 100]);
+});
