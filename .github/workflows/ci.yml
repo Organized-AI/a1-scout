@@ -1,0 +1,69 @@
+# The PR Gate: every pull request and every push to main runs these jobs. Branch protection should require only the
+# final "PR Gate" job, which fails if any job it depends on did not succeed. Patterned on podcast-agent's ci.yml.
+# Every action is pinned to a commit SHA (the comment names the tag). Nothing here deploys: deploys are done by a
+# human (AGENTS.md rule 5), and no job has a Cloudflare, Hugging Face or Scout secret.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WRANGLER_VERSION: "4.129.0"
+
+jobs:
+  worker:
+    name: Worker tests and bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: 22
+      - name: Worker tests (node --test, no dependencies)
+        run: node --test tests/*.test.mjs
+      - name: Worker bundles (wrangler dry run; no account, no deploy)
+        run: npx --yes "wrangler@${WRANGLER_VERSION}" deploy --dry-run --outdir "$RUNNER_TEMP/dist"
+
+  agent:
+    name: Mac agent tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 is /usr/bin/python3 on macOS, which the LaunchAgents run; 3.13 is current.
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Agent tests (unittest, no dependencies)
+        run: python -m unittest discover -s tests -v
+
+  gate:
+    name: PR Gate
+    if: always()
+    needs: [worker, agent]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every required job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = "success" ] || exit 1; done

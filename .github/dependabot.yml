@@ -1,0 +1,16 @@
+# Weekly updates for the pinned GitHub Actions (the repo has no package manifest). A cooldown lets a new release age
+# a week before it is proposed, which keeps freshly published (and possibly compromised) versions out.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

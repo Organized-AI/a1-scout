@@ -1,4 +1,5 @@
 """Speed measurements reuse Bench retries without mixing quality rows or paths."""
+import io
 import json
 from pathlib import Path
 import sys
@@ -48,11 +49,11 @@ class SpeedQueue(unittest.TestCase):
         self.assertEqual([x[2]["uid"] for x in self.sent], ["synthetic-uid"] * 2)
 
     def test_server_errors_retry_and_client_rejections_drop(self):
-        self.fail = urllib.error.HTTPError("http://fake", 503, "unavailable", {}, None)
+        self.fail = urllib.error.HTTPError("http://fake", 503, "unavailable", {}, io.BytesIO(b""))
         self.addCleanup(self.fail.close)
         U.publish_rows([self.row], self.A)
         self.assertTrue(self.queue.exists())
-        self.fail = urllib.error.HTTPError("http://fake", 400, "bad row", {}, None)
+        self.fail = urllib.error.HTTPError("http://fake", 400, "bad row", {}, io.BytesIO(b""))
         self.addCleanup(self.fail.close)
         U.publish_rows([self.row], self.A)
         self.assertFalse(self.queue.exists())
